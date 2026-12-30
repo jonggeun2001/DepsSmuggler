@@ -379,7 +379,9 @@ describe('Maven 검색 경로와 오류 처리', () => {
     });
 
     it('키워드를 공개 검색 API에 GET으로 전달하고 좌표와 버전을 반환한다', async () => {
-      get.mockResolvedValueOnce(response(result, { g: 'org.example', a: 'open-api', v: '1.0' }));
+      get
+        .mockResolvedValueOnce(response(result, { g: 'org.example', a: 'open-api', v: '1.0' }))
+        .mockResolvedValueOnce(response());
 
       expect(await downloader.searchPackages(' open ')).toEqual([
         {
@@ -395,7 +397,7 @@ describe('Maven 검색 경로와 오류 처리', () => {
           metadata: { groupId: 'org.example', artifactId: 'open-api' },
         },
       ]);
-      expect(get).toHaveBeenCalledTimes(1);
+      expect(get).toHaveBeenCalledTimes(2);
       expect(get).toHaveBeenCalledWith(primary, {
         params: { q: 'open', rows: 20, wt: 'json' },
         timeout: 3000,
@@ -414,10 +416,121 @@ describe('Maven 검색 경로와 오류 처리', () => {
       expect(get.mock.calls[1][1].params).toEqual(get.mock.calls[0][1].params);
     });
 
-    it('정상적인 빈 결과는 다시 조회하지 않는다', async () => {
-      get.mockResolvedValueOnce(response());
+    it('첫 검색이 성공해도 누락된 Spark 3.5 후보를 보충하고 20건 제한 전에 정렬한다', async () => {
+      const g = 'org.opensearch.client';
+      const older = Array.from({ length: 20 }, (_, i) => ({
+        g,
+        a: `opensearch-spark-30_2.${i}`,
+        latestVersion: '1.3.0',
+      }));
+      get
+        .mockResolvedValueOnce(response(...older))
+        .mockResolvedValueOnce(
+          response(
+            { g, a: 'opensearch-spark-35_2.12', latestVersion: '2.0.0' },
+            { g, a: 'opensearch-spark-35_2.13', latestVersion: '2.0.0' }
+          )
+        );
+
+      const results = await downloader.searchPackages('opensearch-spark-35');
+      expect(get.mock.calls.map(([url]) => url)).toEqual([primary, secondary]);
+      expect(get.mock.calls[1][1].timeout).toBe(3000);
+      expect(get.mock.calls[1][1].params).toEqual({
+        q: 'a:opensearch-spark-35*',
+        rows: 20,
+        wt: 'json',
+      });
+      expect(results).toHaveLength(20);
+      expect(results.slice(0, 2).map((pkg) => pkg.name)).toEqual([
+        `${g}:opensearch-spark-35_2.12`,
+        `${g}:opensearch-spark-35_2.13`,
+      ]);
+      expect(results.some((pkg) => pkg.name === `${g}:opensearch-spark-30_2.12`)).toBe(true);
+    });
+
+    it('두 목록에서 같은 좌표는 높은 버전만 남기고 다른 그룹과 Scala 버전은 보존한다', async () => {
+      const pkg = { g: 'example', a: 'spark-35_2.12', latestVersion: '1.9' };
+      get
+        .mockResolvedValueOnce(response(pkg, { ...pkg, g: 'other', latestVersion: '3.0' }))
+        .mockResolvedValueOnce(
+          response(
+            { ...pkg, latestVersion: '1.10' },
+            { ...pkg, latestVersion: '1.2' },
+            { ...pkg, g: 'other', latestVersion: '2.0' },
+            { ...pkg, a: 'spark-35_2.13' }
+          )
+        );
+      const results = await downloader.searchPackages('spark-35');
+      expect(results).toHaveLength(3);
+      expect(Object.fromEntries(results.map((pkg) => [pkg.name, pkg.version]))).toEqual({
+        'example:spark-35_2.12': '1.10',
+        'other:spark-35_2.12': '3.0',
+        'example:spark-35_2.13': '1.9',
+      });
+    });
+
+    it('첫 API가 정상 0건이어도 다른 색인의 후보를 반환한다', async () => {
+      get.mockResolvedValueOnce(response()).mockResolvedValueOnce(response(result));
+      expect(await downloader.searchPackages('open')).toMatchObject([{ name: 'com.example:open' }]);
+      expect(get).toHaveBeenCalledTimes(2);
+    });
+
+    it('첫 목록이 비어 있으면 보충 검색 실패를 결과 없음으로 숨기지 않는다', async () => {
+      get.mockResolvedValueOnce(response()).mockRejectedValueOnce({ response: { status: 403 } });
+      await expect(downloader.searchPackages('open')).rejects.toMatchObject({
+        failure: { code: 'HTTP', status: 403 },
+      });
+      expect(get.mock.calls[1][1].timeout).toBe(10000);
+    });
+
+    it('첫 요청이 시간 초과돼도 접두어 검색으로 Scala 버전을 찾는다', async () => {
+      get
+        .mockRejectedValueOnce({ code: 'ECONNABORTED' })
+        .mockResolvedValueOnce(response({ g: 'example', a: 'spark-35_2.13', v: '2.0' }));
+      expect(await downloader.searchPackages('spark-35_2.13')).toMatchObject([
+        { name: 'example:spark-35_2.13', version: '2.0' },
+      ]);
+      expect(get.mock.calls[1][1].params.q).toBe('a:spark-35_2.13*');
+    });
+
+    it('요청이 취소되면 부분 결과로 바꾸지 않는다', async () => {
+      const cancellation = { __CANCEL__: true };
+      get.mockResolvedValueOnce(response(result)).mockRejectedValueOnce(cancellation);
+      await expect(downloader.searchPackages('open')).rejects.toMatchObject({
+        cause: cancellation,
+      });
+    });
+
+    it('두 색인에 모두 후보가 없으면 빈 결과를 반환한다', async () => {
+      get.mockResolvedValue(response());
       expect(await downloader.searchPackages('nonexistent')).toEqual([]);
-      expect(get).toHaveBeenCalledTimes(1);
+      expect(get).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([{ response: { status: 403 } }, { code: 'ETIMEDOUT' }, { response: { status: 429 } }])(
+      '보충 검색 실패 시 첫 번째 검색 결과를 유지한다 (%j)',
+      async (error) => {
+        get.mockResolvedValueOnce(response(result)).mockRejectedValueOnce(error);
+        expect(await downloader.searchPackages('open')).toMatchObject([
+          { name: 'com.example:open' },
+        ]);
+        expect(get).toHaveBeenCalledTimes(2);
+      }
+    );
+
+    it('보충 검색의 잘못된 응답은 유효한 첫 목록을 덮어쓰지 않는다', async () => {
+      get
+        .mockResolvedValueOnce(response(result))
+        .mockResolvedValueOnce({ data: '<html>error</html>' });
+      expect(await downloader.searchPackages('open')).toMatchObject([{ name: 'com.example:open' }]);
+      expect(get).toHaveBeenCalledTimes(2);
+    });
+
+    it('복합 검색식은 아티팩트 접두어로 변환하지 않는다', async () => {
+      get.mockResolvedValue(response());
+      const query = 'spring-boot OR starter';
+      await downloader.searchPackages(query);
+      expect(get.mock.calls.map(([, config]) => config.params.q)).toEqual([query, query]);
     });
 
     it.each([

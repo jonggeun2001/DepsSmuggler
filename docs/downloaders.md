@@ -373,10 +373,11 @@ packages/flink-metrics-1.20.5.pom
 
 ### 검색 결과 필드
 
-GUI와 CLI의 `searchPackages`는 Maven Central 검색에 [공개 REST API](https://central.sonatype.org/search/rest-api-guide/)를 사용합니다. 웹사이트 내부 검색 요청이 HTTP 403으로 거부되던 문제를 해결하기 위해 두 [Maven 검색 주소](https://maven.apache.org/maven-indexer/search-backend-smo/apidocs/constant-values.html)를 사용합니다.
+GUI와 CLI는 Maven Central의 [공개 검색 API](https://central.sonatype.org/search/rest-api-guide/)를 사용합니다. [두 검색 주소](https://maven.apache.org/maven-indexer/search-backend-smo/apidocs/constant-values.html)는 색인 갱신 시점과 검색어 처리 방식이 달라 HTTP 200 응답에도 일부 좌표가 빠질 수 있습니다.
 
-- 키워드는 `search.maven.org/solrsearch/select`에 GET으로 요청합니다. 첫 요청의 제한 시간은 3초입니다. 복구 가능한 오류가 발생하면 `central.sonatype.com/solrsearch/select`에 같은 쿼리로 한 번 더 요청하며 제한 시간은 10초입니다.
-- 검색 결과는 API 순서대로 최대 20건을 요청합니다. `g`와 `a`를 합쳐 이름을 만들고 버전은 `latestVersion` 또는 `v`를 사용합니다. 공개 응답에는 앱 사용 수가 없어 인기도 지표를 표시하지 않습니다.
+- 키워드는 `search.maven.org/solrsearch/select`에 먼저 요청하고 `central.sonatype.com/solrsearch/select`에서도 후보를 조회합니다. 첫 요청은 3초, 두 번째 요청은 기존 후보가 있으면 3초, 없으면 10초로 제한합니다.
+- 영문자·숫자·밑줄로 시작하고 영문자·숫자·점·하이픈·밑줄만 포함하는 단어 중 하이픈이나 밑줄이 있는 경우 두 번째 검색에서 아티팩트 이름의 접두어를 사용합니다. 예를 들어 `opensearch-spark-35`는 `a:opensearch-spark-35*`로 조회해 Scala 버전이 붙은 후보를 찾습니다. 나머지 검색어는 그대로 전달합니다.
+- 주소별로 최대 20건을 요청합니다. 두 목록에서 같은 `groupId:artifactId`는 버전 비교 결과가 더 높은 항목을 남깁니다. 버전은 `latestVersion` 또는 `v`를 사용합니다. 그룹이나 Scala 접미사가 다르면 별도 후보입니다. 검색어와의 관련도로 정렬한 다음 최대 20건을 반환합니다. 앱 사용 수는 공개 응답에 없어 표시하지 않습니다.
 - `groupId:artifactId`는 저장소의 `maven-metadata.xml`에서 버전을 읽습니다. XML에 그룹이나 아티팩트가 명시된 경우 요청과 일치하는지 확인하고 `versioning/versions/version`만 읽습니다. [Maven 버전 정렬 규칙](https://maven.apache.org/pom.html#version-order-specification)에 따라 `RELEASE`·`Final`·`GA`를 정식판으로 취급합니다. 숫자 버전이 같으면 정식판이 RC·베타 등 사전 출시판보다 앞에 옵니다. 예를 들어 `1.0`과 `1.0.0`은 숫자 부분이 같으므로 `1.0-RC2`가 `1.0.0-RC1`보다 앞에 옵니다. Central은 버전별 결과를 반환합니다. 메타데이터 조회에서 복구 가능한 오류가 발생하면 두 검색 주소에 정확한 좌표로 버전을 조회합니다(최대 100건). 응답에 요청한 그룹·아티팩트와 다른 항목이 섞이거나 좌표가 빠지면 해당 응답을 거부합니다. 외부 저장소는 선택한 주소에서만 조회하고 첫 버전 한 건을 반환합니다.
 
 ```typescript
@@ -390,7 +391,9 @@ interface PackageInfo {
 
 ### 에러 처리
 
-Central에서 HTTP 403·404·408·5xx, 연결 실패, 시간 초과 또는 잘못된 응답을 받으면 다음 조회 경로를 시도합니다. 총 건수가 양수인데 첫 페이지가 비어 있으면 잘못된 응답입니다. 정상 0건, 인증서 오류, 요청 제한(429)은 다른 주소로 재요청하지 않습니다. 마지막 요청도 실패하면 [검색 오류와 재시도](search-errors.md)에 따라 오류 종류와 HTTP 상태를 전달합니다.
+첫 요청이 HTTP 403·404·408·5xx, 연결 실패, 시간 초과, 잘못된 응답으로 실패하면 다음 검색 주소를 시도합니다. 총 건수가 양수인데 첫 페이지가 비어 있으면 잘못된 응답입니다. 첫 요청의 인증서 오류·요청 제한(429)은 즉시 전달합니다.
+
+키워드는 첫 응답이 0건이어도 두 번째 주소를 조회합니다. 두 번째 요청이 실패하면 이미 받은 후보가 있을 때만 그 목록을 사용합니다. 취소는 부분 결과로 바꾸지 않습니다. 좌표별 버전 조회는 한 경로에서 정상 응답을 받으면 종료합니다. [검색 오류와 재시도](search-errors.md)에 오류 전달 방식을 정리했습니다.
 
 ### 사용 예시
 ```typescript

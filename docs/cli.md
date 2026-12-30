@@ -280,7 +280,7 @@ depssmuggler search com.ibm.db2.jcc:db2jcc4 -t maven --maven-repository https://
 depssmuggler download -t maven -p com.ibm.db2.jcc:db2jcc4 -V 10.1 --maven-repository https://artifacts.alfresco.com/nexus/content/repositories/public/
 ```
 
-저장소를 지정하지 않으면 Maven Central을 사용합니다. `depssmuggler search open -t maven`처럼 키워드를 입력하면 첫 공개 검색 API가 403을 반환하거나 지연될 때 다른 공개 검색 API로 전환합니다. `depssmuggler search org.springframework:spring-core -t maven`처럼 좌표를 지정하면 저장소의 버전 목록을 먼저 조회합니다.
+저장소를 지정하지 않으면 Maven Central을 사용합니다. `depssmuggler search opensearch-spark-35 -t maven`처럼 키워드를 입력하면 두 공개 검색 API의 결과를 합치고 같은 좌표는 한 번만 표시합니다. 검색어와 가까운 아티팩트부터 최대 20건을 고른 뒤 `--limit`을 적용합니다. `depssmuggler search org.springframework:spring-core -t maven`처럼 좌표를 지정하면 저장소의 버전 목록을 먼저 조회합니다.
 
 외부 저장소를 선택하면 검색·버전 목록은 **선택한 저장소만**, POM·부모 POM·BOM·플러그인·아티팩트 조회는 **선택한 저장소 → Maven Central** 순으로 최대 두 저장소를 사용합니다. `latest` 다운로드도 이 순서상 처음 성공한 저장소의 `latest`/`release`를 사용합니다. 외부 저장소는 `groupId:artifactId`로 검색하고, 일반 키워드 검색은 Central 선택 시에만 사용할 수 있습니다. 버전 목록 메타데이터를 제공하지 않는 저장소는 명시 버전으로 다운로드하거나 좌표 목록으로 가져오세요.
 
