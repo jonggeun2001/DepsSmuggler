@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Keep the native Docker image ID check on the previously verified runner.
+        os: [ubuntu-24.04, windows-latest, macos-latest]
         node-version: ['24.22.1']
 
     runs-on: ${{ matrix.os }}
@@ -198,7 +199,8 @@ jobs:
 
   e2e:
     name: Playwright E2E
-    runs-on: ubuntu-latest
+    # Playwright 1.57 does not have a Chromium dependency manifest for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout code

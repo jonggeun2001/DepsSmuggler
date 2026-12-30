@@ -1,6 +1,6 @@
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import { MAVEN_CENTRAL_URL, normalizeMavenRepositoryUrl } from '../../utils/maven-repositories';
-import { QueryRequestError } from '../../utils/query-error';
+import { QueryRequestError, toQueryFailure } from '../../utils/query-error';
 import { getMavenRepositories, tryMavenRepositories } from '../shared/maven-repositories';
 import * as path from 'path';
 import axios, { AxiosInstance } from 'axios';
@@ -15,10 +15,6 @@ import logger from '../../utils/logger';
 import { verifyFileChecksum } from '../shared/integrity/checksum';
 import { isNativeArtifact } from '../shared/maven-utils';
 import { sanitizePath } from '../shared/path-utils';
-import {
-  retryWithExponentialBackoff,
-  isRetryableHttpError,
-} from '../shared/retry-utils';
 import { BaseLanguageDownloader } from './lang-shared/base-language-downloader';
 import { waitForDownloadResume, type DownloadControlOptions } from '../shared/download-control';
 
@@ -30,6 +26,7 @@ export interface MavenDownloadOptions extends DownloadControlOptions {
 
 // Maven Central Search API 응답 타입
 interface MavenSearchResponse {
+  responseHeader?: { status: number };
   response: {
     numFound: number;
     docs: MavenArtifact[];
@@ -40,7 +37,7 @@ interface MavenArtifact {
   id: string;
   g: string; // groupId
   a: string; // artifactId
-  v: string; // version
+  v?: string; // version
   p?: string; // packaging (jar, war, pom, etc.)
   timestamp?: number;
   ec?: string[]; // extensions/classifiers
@@ -48,32 +45,44 @@ interface MavenArtifact {
   repositoryId?: string;
 }
 
-// Sonatype API 응답 타입
-interface SonatypeVersionResponse {
-  versions: Array<{
-    version: string;
-  }>;
+type ParsedMavenQuery =
+  | { type: 'keyword'; keyword: string }
+  | { type: 'coordinates'; groupId: string; artifactId: string };
+
+function canTryNextSearchApi(error: unknown): boolean {
+  const { code, status } = toQueryFailure(error);
+  return (
+    code === 'TIMEOUT' ||
+    code === 'NETWORK' ||
+    code === 'INVALID_RESPONSE' ||
+    status === 403 ||
+    status === 404 ||
+    status === 408 ||
+    (status !== undefined && status >= 500)
+  );
 }
 
-// Sonatype 키워드 검색 응답 타입
-interface SonatypeSearchResponse {
-  components: Array<{
-    namespace: string;
-    name: string;
-    latestVersionInfo?: {
-      version: string;
-    };
-    nsPopularityAppCount?: number; // 인기도 (앱 사용 수)
-  }>;
-  totalResultCount: number;
+const mavenVersionCollator = new Intl.Collator('en', { numeric: true });
+
+function splitMavenVersion(version: string) {
+  const base = version.match(/^\d+(?:\.\d+)*/)?.[0] ?? '';
+  return {
+    numbers: base ? base.split('.') : [],
+    qualifiers: version.slice(base.length).toLowerCase().match(/\d+|[^\d._-]+/g) ?? [],
+  };
 }
 
-// 파싱된 Maven 쿼리 타입
-interface ParsedMavenQuery {
-  type: 'keyword' | 'coordinates';
-  groupId?: string;
-  artifactId?: string;
-  keyword?: string;
+// 정식판을 기준으로 사전 출시판은 음수, 서비스 팩과 후속 빌드는 양수로 비교한다.
+function mavenPartOrder(part: string): number {
+  if (/^0+$/.test(part) || /^(?:release|final|ga)$/.test(part)) return 0;
+  if (/^\d+$/.test(part)) return 3;
+  if (/^(?:alpha|a)$/.test(part)) return -5;
+  if (/^(?:beta|b)$/.test(part)) return -4;
+  if (/^(?:milestone|m|ea|preview)$/.test(part)) return -3;
+  if (/^(?:rc|cr)$/.test(part)) return -2;
+  if (part === 'snapshot') return -1;
+  if (part === 'sp') return 1;
+  return 2;
 }
 
 // 아티팩트 타입
@@ -126,7 +135,7 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
   readonly type = 'maven' as const;
   private client: AxiosInstance;
   private readonly searchUrl = 'https://search.maven.org/solrsearch/select';
-  private readonly repoUrl = 'https://repo1.maven.org/maven2';
+  private readonly repoUrl = MAVEN_CENTRAL_URL;
 
   constructor() {
     super();
@@ -138,48 +147,63 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
     });
   }
 
-  /**
-   * 아티팩트 검색 (입력 형식에 따라 최적 API 선택)
-   */
   async searchPackages(query: string, repositoryUrl?: string): Promise<PackageInfo[]> {
-    const selectedRepository = normalizeMavenRepositoryUrl(repositoryUrl ?? this.repoUrl);
+    const repository = normalizeMavenRepositoryUrl(repositoryUrl ?? this.repoUrl);
+    const central = repository === MAVEN_CENTRAL_URL;
     const parsed = this.parseMavenQuery(query);
-    if (selectedRepository !== MAVEN_CENTRAL_URL && parsed.type !== 'coordinates') {
+    const validCoordinates =
+      parsed.type === 'coordinates' &&
+      /^[\w-]+(?:\.[\w-]+)*$/.test(parsed.groupId) &&
+      /^[\w.+-]+$/.test(parsed.artifactId) &&
+      parsed.artifactId !== '.' &&
+      parsed.artifactId !== '..';
+    if (!central && !validCoordinates) {
       throw new Error('외부 Maven 저장소는 groupId:artifactId 형식으로 검색하세요.');
     }
 
-    // coordinates 형식이면 Sonatype API 우선 사용
-    if (parsed.type === 'coordinates' && parsed.groupId && parsed.artifactId) {
-      const groupId = parsed.groupId;
-      const artifactId = parsed.artifactId;
-      if (selectedRepository !== MAVEN_CENTRAL_URL) {
-        const versions = await this.getVersions(`${groupId}:${artifactId}`, selectedRepository);
-        return versions.length ? [{
-          type: 'maven', name: `${groupId}:${artifactId}`, version: versions[0],
+    try {
+      if (parsed.type === 'coordinates') {
+        if (!validCoordinates) return [];
+        const { groupId, artifactId } = parsed;
+        const name = `${groupId}:${artifactId}`;
+        const versions = await this.getVersions(name, repository);
+        return (central ? versions : versions.slice(0, 1)).map((version) => ({
+          type: 'maven',
+          name,
+          version,
           metadata: { groupId, artifactId },
-        }] : [];
+        }));
       }
-      try {
-        return await retryWithExponentialBackoff(
-          () => this.searchViaSonatypeApi(groupId, artifactId),
-          {
-            maxRetries: 2,
-            delayMs: 1000,
-            shouldRetry: isRetryableHttpError,
-          }
-        );
-      } catch (sonatypeError) {
-        logger.warn('Sonatype API 실패, Search API로 fallback', {
-          query,
-          sonatypeError,
-        });
-        // fallback: Search API 시도
-        return await this.searchViaSearchApi(query);
-      }
-    }
 
-    // keyword 형식이면 Search API 사용
-    return await this.searchViaSearchApi(query);
+      if (!parsed.keyword) return [];
+      return await this.searchCentral({ q: parsed.keyword, rows: 20 }, (doc) => {
+        const version = doc.latestVersion ?? doc.v;
+        if (
+          typeof doc.g !== 'string' ||
+          !doc.g.trim() ||
+          typeof doc.a !== 'string' ||
+          !doc.a.trim() ||
+          typeof version !== 'string' ||
+          !version.trim()
+        ) {
+          throw new QueryRequestError('INVALID_RESPONSE');
+        }
+        return {
+          type: 'maven',
+          name: `${doc.g}:${doc.a}`,
+          version,
+          metadata: { groupId: doc.g, artifactId: doc.a },
+        };
+      });
+    } catch (error) {
+      if (error instanceof QueryRequestError) throw error;
+      const failure = toQueryFailure(error);
+      logger.error('Maven 아티팩트 검색 실패', { query, failure });
+      throw Object.assign(new QueryRequestError(failure.code, failure.status), {
+        message: `Maven 검색 실패: ${query}\n${failure.message}`,
+        cause: error,
+      });
+    }
   }
 
   /**
@@ -204,115 +228,37 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
     };
   }
 
-  /**
-   * Sonatype API를 사용한 검색 (coordinates 형식용)
-   */
-  private async searchViaSonatypeApi(
-    groupId: string,
-    artifactId: string
-  ): Promise<PackageInfo[]> {
-    try {
-      const response = await this.client.get<SonatypeVersionResponse>(
-        `https://central.sonatype.com/api/internal/browse/component/versions`,
-        {
-          params: {
-            namespace: groupId,
-            name: artifactId,
-          },
-          timeout: 10000,
-        }
-      );
-
-      // API 응답 구조 검증
-      if (!response.data?.versions || !Array.isArray(response.data.versions)) {
-        logger.warn('Sonatype API 응답에 versions 배열 없음', {
-          groupId,
-          artifactId,
-          responseData: JSON.stringify(response.data).slice(0, 200),
+  /** 공개 검색 API에서 유효한 응답을 받으면 결과가 0건이어도 종료한다. */
+  private async searchCentral<T>(
+    params: { q: string; rows: number; core?: 'gav' },
+    parse: (doc: MavenArtifact) => T
+  ): Promise<T[]> {
+    return tryMavenRepositories(
+      [this.searchUrl, 'https://central.sonatype.com/solrsearch/select'],
+      async (url) => {
+        const { data } = await this.client.get<MavenSearchResponse>(url, {
+          params: { ...params, wt: 'json' },
+          timeout: url === this.searchUrl ? 3000 : 10000,
         });
-        throw new Error('Invalid Sonatype API response: missing versions array');
-      }
-
-      return response.data.versions.map((version) => ({
-        type: 'maven',
-        name: `${groupId}:${artifactId}`,
-        version: version.version,
-        metadata: { groupId, artifactId },
-      }));
-    } catch (error) {
-      logger.error('Sonatype API 검색 실패', { groupId, artifactId, error });
-      throw error;
-    }
-  }
-
-  /**
-   * Sonatype Central API로 키워드 검색 (POST 요청)
-   * search.maven.org가 불안정하여 대체 API 사용
-   */
-  private async searchViaSearchApi(query: string): Promise<PackageInfo[]> {
-    try {
-      return await retryWithExponentialBackoff(
-        async () => {
-          const response = await this.client.post<SonatypeSearchResponse>(
-            'https://central.sonatype.com/api/internal/browse/components',
-            {
-              searchTerm: query,
-              sortField: 'nsPopularityAppCount', // 인기순 정렬
-              sortDirection: 'desc',
-              page: 0,
-              size: 20, // API 최대값
-            },
-            {
-              timeout: 15000,
-              headers: {
-                'Content-Type': 'application/json',
-                Accept: 'application/json',
-              },
-            }
-          );
-
-          return response.data.components.flatMap((comp) => {
-            const latestVersion = comp.latestVersionInfo?.version;
-            if (!latestVersion) {
-              return [];
-            }
-
-            return [{
-              type: 'maven' as const,
-              name: `${comp.namespace}:${comp.name}`,
-              version: latestVersion,
-              metadata: {
-                groupId: comp.namespace,
-                artifactId: comp.name,
-                popularityCount: comp.nsPopularityAppCount,
-              },
-            }];
-          });
-        },
-        {
-          maxRetries: 2,
-          delayMs: 1000,
-          shouldRetry: isRetryableHttpError,
+        const docs = data?.response?.docs;
+        const count = data?.response?.numFound;
+        // 항상 첫 페이지를 요청하므로 총 건수가 양수이면 문서가 있어야 한다.
+        if (
+          (data?.responseHeader && data.responseHeader.status !== 0) ||
+          !Array.isArray(docs) ||
+          !Number.isSafeInteger(count) ||
+          count < docs.length ||
+          (count > 0 && docs.length === 0)
+        ) {
+          throw new QueryRequestError('INVALID_RESPONSE');
         }
-      );
-    } catch (error) {
-      logger.error('Maven 아티팩트 검색 실패 (Sonatype API)', { query, error });
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const isTimeout = errorMessage.includes('timeout') || errorMessage.includes('ETIMEDOUT');
-      const isNetworkError = errorMessage.includes('ECONNREFUSED') || errorMessage.includes('ENOTFOUND');
-
-      let userMessage = `Maven 검색 실패: ${query}\n`;
-      if (isTimeout) {
-        userMessage += `API 요청 시간이 초과되었습니다.\n`;
-      } else if (isNetworkError) {
-        userMessage += `네트워크에 연결할 수 없습니다.\n`;
-      } else {
-        userMessage += `central.sonatype.com API에 연결할 수 없습니다.\n`;
-      }
-      userMessage += `잠시 후 다시 시도해주세요. (${errorMessage.substring(0, 100)})`;
-
-      throw Object.assign(new Error(userMessage), { cause: error });
-    }
+        return docs.map((doc) => {
+          if (!doc || typeof doc !== 'object') throw new QueryRequestError('INVALID_RESPONSE');
+          return parse(doc);
+        });
+      },
+      canTryNextSearchApi
+    );
   }
 
   /**
@@ -324,11 +270,10 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
     try {
       return await this.getVersionsFromMetadata(groupId, artifactId, selectedRepository);
     } catch (error) {
-      if (selectedRepository !== MAVEN_CENTRAL_URL) throw error;
+      if (selectedRepository !== MAVEN_CENTRAL_URL || !canTryNextSearchApi(error)) throw error;
       return this.getVersionsFromSearchApi(groupId, artifactId);
     }
   }
-
 
   /**
    * maven-metadata.xml에서 버전 목록 조회
@@ -342,7 +287,7 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
       timeout: 10000,
     });
 
-    const versions = this.parseMetadataXml(response.data);
+    const versions = this.parseMetadataXml(response.data, groupId, artifactId);
 
     // 버전 정렬 (최신순)
     return versions.sort((a, b) => this.compareVersions(b, a));
@@ -351,38 +296,46 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
   /**
    * maven-metadata.xml 파싱
    */
-  private parseMetadataXml(xml: string): string[] {
-    if (typeof xml !== 'string' || !/<metadata(?:\s|>)/.test(xml) || XMLValidator.validate(xml) !== true) {
+  private parseMetadataXml(xml: string, groupId: string, artifactId: string): string[] {
+    if (typeof xml !== 'string' || XMLValidator.validate(xml) !== true) {
       throw new QueryRequestError('INVALID_RESPONSE');
     }
-    const versionRegex = /<version>([^<]+)<\/version>/g;
-    const versions: string[] = [];
-    let match;
-
-    while ((match = versionRegex.exec(xml)) !== null) {
-      versions.push(match[1]);
+    const { metadata } = new XMLParser({ parseTagValue: false, processEntities: false }).parse(xml);
+    if (metadata === '') return [];
+    if (
+      !metadata ||
+      typeof metadata !== 'object' ||
+      Array.isArray(metadata) ||
+      (metadata.groupId !== undefined && metadata.groupId !== groupId) ||
+      (metadata.artifactId !== undefined && metadata.artifactId !== artifactId)
+    ) {
+      throw new QueryRequestError('INVALID_RESPONSE');
     }
 
-    return versions;
+    const list = metadata.versioning?.versions;
+    if (list === '') return [];
+    const values: unknown = list?.version;
+    return (Array.isArray(values) ? values : [values]).map((version) => {
+      if (typeof version !== 'string' || !version.trim()) {
+        throw new QueryRequestError('INVALID_RESPONSE');
+      }
+      return version;
+    });
   }
 
   /**
    * Search API에서 버전 목록 조회 (폴백용)
    */
   private async getVersionsFromSearchApi(groupId: string, artifactId: string): Promise<string[]> {
-    const response = await this.client.get<MavenSearchResponse>(this.searchUrl, {
-      params: {
-        q: `g:"${groupId}" AND a:"${artifactId}"`,
-        core: 'gav',
-        rows: 100,
-        wt: 'json',
-      },
-    });
-
-    if (!Array.isArray(response.data?.response?.docs) || response.data.response.docs.some(doc => typeof doc.v !== 'string')) {
-      throw new QueryRequestError('INVALID_RESPONSE');
-    }
-    const versions = response.data.response.docs.map((doc) => doc.v);
+    const versions = await this.searchCentral(
+      { q: `g:"${groupId}" AND a:"${artifactId}"`, core: 'gav', rows: 100 },
+      (doc) => {
+        if (doc.g !== groupId || doc.a !== artifactId || typeof doc.v !== 'string' || !doc.v.trim()) {
+          throw new QueryRequestError('INVALID_RESPONSE');
+        }
+        return doc.v;
+      }
+    );
 
     // 버전 정렬 (최신순)
     return versions.sort((a, b) => this.compareVersions(b, a));
@@ -855,29 +808,29 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
     }
   }
 
-  /**
-   * 버전 비교
-   */
+  /** 검색 결과의 숫자 버전과 Maven의 공통 한정자를 비교한다. */
   private compareVersions(a: string, b: string): number {
-    const normalize = (v: string) =>
-      v.split(/[.-]/).map((p) => {
-        const num = parseInt(p, 10);
-        return isNaN(num) ? p : num;
-      });
+    const left = splitMavenVersion(a);
+    const right = splitMavenVersion(b);
 
-    const partsA = normalize(a);
-    const partsB = normalize(b);
-
-    for (let i = 0; i < Math.max(partsA.length, partsB.length); i++) {
-      const partA = partsA[i] ?? 0;
-      const partB = partsB[i] ?? 0;
-
-      if (typeof partA === 'number' && typeof partB === 'number') {
-        if (partA !== partB) return partA - partB;
-      } else {
-        const strA = String(partA);
-        const strB = String(partB);
-        if (strA !== strB) return strA.localeCompare(strB);
+    // 1.0과 1.0.0의 숫자 부분을 같게 맞춘 뒤 RC 등의 한정자를 비교한다.
+    for (let i = 0; i < Math.max(left.numbers.length, right.numbers.length); i++) {
+      const x = left.numbers[i] ?? '0';
+      const y = right.numbers[i] ?? '0';
+      const compared = mavenVersionCollator.compare(x, y);
+      if (compared) return compared;
+    }
+    for (let i = 0; i < Math.max(left.qualifiers.length, right.qualifiers.length); i++) {
+      const x = left.qualifiers[i] ?? '0';
+      const y = right.qualifiers[i] ?? '0';
+      if (x === y) continue;
+      const rankX = mavenPartOrder(x);
+      const rankY = mavenPartOrder(y);
+      if (rankX !== rankY) return rankX - rankY;
+      // 같은 순위의 별칭은 동등하게 처리하고 숫자와 사용자 한정자는 값으로 비교한다.
+      if (rankX > 1) {
+        const compared = mavenVersionCollator.compare(x, y);
+        if (compared) return compared;
       }
     }
     return 0;
