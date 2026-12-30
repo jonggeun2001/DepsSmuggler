@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { getMavenDownloader } from './maven';
+import { toQueryFailure } from '../../utils/query-error';
+import { getMavenDownloader, MavenDownloader } from './maven';
 
 describe('maven downloader', () => {
   let downloader: ReturnType<typeof getMavenDownloader>;
@@ -56,7 +57,6 @@ describe('maven downloader', () => {
 });
 
 // MavenDownloader 클래스 메서드 테스트 (모킹)
-import { MavenDownloader } from './maven';
 
 describe('MavenDownloader 클래스 메서드 테스트', () => {
   let downloader: MavenDownloader;
@@ -68,62 +68,6 @@ describe('MavenDownloader 클래스 메서드 테스트', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
-  });
-
-  describe('searchPackages', () => {
-    it('검색 결과 성공 처리', async () => {
-      const mockClient = {
-        post: vi.fn().mockResolvedValue({
-          data: {
-            components: [
-              {
-                namespace: 'com.google.code.gson',
-                name: 'gson',
-                latestVersionInfo: { version: '2.10.1' },
-                nsPopularityAppCount: 150000,
-              },
-              {
-                namespace: 'org.json',
-                name: 'json',
-                latestVersionInfo: { version: '20231013' },
-                nsPopularityAppCount: 80000,
-              },
-            ],
-            totalResultCount: 2,
-          },
-        }),
-      };
-      (downloader as any).client = mockClient;
-
-      const results = await downloader.searchPackages('gson');
-
-      expect(results.length).toBe(2);
-      expect(results[0].name).toBe('com.google.code.gson:gson');
-      expect(results[0].version).toBe('2.10.1');
-      expect(results[0].type).toBe('maven');
-      expect(results[0].metadata?.popularityCount).toBe(150000);
-    });
-
-    it('검색 결과 없음', async () => {
-      const mockClient = {
-        post: vi.fn().mockResolvedValue({
-          data: { components: [], totalResultCount: 0 },
-        }),
-      };
-      (downloader as any).client = mockClient;
-
-      const results = await downloader.searchPackages('nonexistent-package-xyz');
-      expect(results).toHaveLength(0);
-    });
-
-    it('네트워크 오류 시 예외 발생', async () => {
-      const mockClient = {
-        post: vi.fn().mockRejectedValue(new Error('Network Error')),
-      };
-      (downloader as any).client = mockClient;
-
-      await expect(downloader.searchPackages('test')).rejects.toThrow();
-    });
   });
 
   describe('getVersions', () => {
@@ -368,7 +312,7 @@ describe('MavenDownloader 클래스 메서드 테스트', () => {
 });
 
 // Maven 검색 안정성 개선 테스트
-describe('Maven 검색 안정성 - Fallback API 및 재시도', () => {
+describe('Maven 검색 경로와 오류 처리', () => {
   let downloader: MavenDownloader;
 
   beforeEach(() => {
@@ -399,7 +343,9 @@ describe('Maven 검색 안정성 - Fallback API 및 재시도', () => {
     });
 
     it('coordinates 형식 공백 제거', () => {
-      const result = (downloader as any).parseMavenQuery('  org.springframework.boot : spring-boot  ');
+      const result = (downloader as any).parseMavenQuery(
+        '  org.springframework.boot : spring-boot  '
+      );
       expect(result).toEqual({
         type: 'coordinates',
         groupId: 'org.springframework.boot',
@@ -417,271 +363,167 @@ describe('Maven 검색 안정성 - Fallback API 및 재시도', () => {
     });
   });
 
-  describe('searchViaSonatypeApi', () => {
-    it('Sonatype API 검색 성공', async () => {
-      const mockClient = {
-        get: vi.fn().mockResolvedValue({
-          data: {
-            versions: [
-              { version: '3.2.0' },
-              { version: '3.1.5' },
-              { version: '3.1.0' },
-            ],
-          },
-        }),
-      };
-      (downloader as any).client = mockClient;
+  describe('searchPackages', () => {
+    const primary = 'https://search.maven.org/solrsearch/select';
+    const secondary = 'https://central.sonatype.com/solrsearch/select';
+    const get = vi.fn();
+    const result = { g: 'com.example', a: 'open', latestVersion: '2.1' };
+    const response = (...docs: unknown[]) => ({ data: { response: { docs } } });
 
-      const results = await (downloader as any).searchViaSonatypeApi(
-        'org.springframework.boot',
-        'spring-boot'
-      );
+    beforeEach(() => {
+      get.mockReset();
+      Object.assign(downloader, { client: { get } });
+    });
 
-      expect(results).toHaveLength(3);
-      expect(results[0].name).toBe('org.springframework.boot:spring-boot');
-      expect(results[0].version).toBe('3.2.0');
-      expect(results[0].type).toBe('maven');
-      expect(results[0].metadata).toEqual({
-        groupId: 'org.springframework.boot',
-        artifactId: 'spring-boot',
-      });
+    it('키워드를 공개 검색 API에 GET으로 전달하고 좌표와 버전을 반환한다', async () => {
+      get.mockResolvedValueOnce(response(result, { g: 'org.example', a: 'open-api', v: '1.0' }));
 
-      expect(mockClient.get).toHaveBeenCalledWith(
-        'https://central.sonatype.com/api/internal/browse/component/versions',
+      expect(await downloader.searchPackages(' open ')).toEqual([
         {
-          params: {
-            namespace: 'org.springframework.boot',
-            name: 'spring-boot',
-          },
-          timeout: 10000,
-        }
-      );
-    });
-
-    it('Sonatype API 네트워크 오류 시 예외 발생', async () => {
-      const mockClient = {
-        get: vi.fn().mockRejectedValue(new Error('Network Error')),
-      };
-      (downloader as any).client = mockClient;
-
-      await expect(
-        (downloader as any).searchViaSonatypeApi('org.test', 'artifact')
-      ).rejects.toThrow('Network Error');
-    });
-  });
-
-  describe('searchViaSearchApi', () => {
-    it('Search API 검색 성공', async () => {
-      const mockClient = {
-        post: vi.fn().mockResolvedValue({
-          data: {
-            components: [
-              {
-                namespace: 'org.springframework.boot',
-                name: 'spring-boot',
-                latestVersionInfo: { version: '3.2.0' },
-                nsPopularityAppCount: 507700,
-              },
-              {
-                namespace: 'org.springframework.boot',
-                name: 'spring-boot-starter',
-                latestVersionInfo: { version: '3.2.0' },
-                nsPopularityAppCount: 1250000,
-              },
-            ],
-            totalResultCount: 2,
-          },
-        }),
-      };
-      (downloader as any).client = mockClient;
-
-      const results = await (downloader as any).searchViaSearchApi('spring-boot');
-
-      expect(results).toHaveLength(2);
-      expect(results[0].name).toBe('org.springframework.boot:spring-boot');
-      expect(results[0].version).toBe('3.2.0');
-      expect(results[0].metadata?.popularityCount).toBe(507700);
-      expect(results[1].metadata?.popularityCount).toBe(1250000);
-    });
-
-    it('인기도가 없는 패키지는 undefined로 처리', async () => {
-      const mockClient = {
-        post: vi.fn().mockResolvedValue({
-          data: {
-            components: [
-              {
-                namespace: 'com.example',
-                name: 'test-lib',
-                latestVersionInfo: { version: '1.0.0' },
-                // nsPopularityAppCount 없음
-              },
-            ],
-            totalResultCount: 1,
-          },
-        }),
-      };
-      (downloader as any).client = mockClient;
-
-      const results = await (downloader as any).searchViaSearchApi('test-lib');
-
-      expect(results).toHaveLength(1);
-      expect(results[0].metadata?.popularityCount).toBeUndefined();
-    });
-
-    it('Search API 504 에러 시 명확한 에러 메시지', async () => {
-      const mockClient = {
-        post: vi.fn().mockRejectedValue({ response: { status: 504 } }),
-      };
-      (downloader as any).client = mockClient;
-
-      await expect((downloader as any).searchViaSearchApi('spring-boot')).rejects.toThrow(
-        /Maven 검색 실패/
-      );
-    });
-
-    it('Search API 재시도 후 성공 (mocking with retry)', async () => {
-      let callCount = 0;
-      const mockClient = {
-        post: vi.fn().mockImplementation(() => {
-          callCount++;
-          if (callCount < 3) {
-            return Promise.reject({ response: { status: 504 } });
-          }
-          return Promise.resolve({
-            data: {
-              components: [
-                {
-                  namespace: 'org.springframework.boot',
-                  name: 'spring-boot',
-                  latestVersionInfo: { version: '3.2.0' },
-                  nsPopularityAppCount: 100000,
-                },
-              ],
-              totalResultCount: 1,
-            },
-          });
-        }),
-      };
-      (downloader as any).client = mockClient;
-
-      const results = await (downloader as any).searchViaSearchApi('spring-boot');
-
-      expect(results).toHaveLength(1);
-      expect(callCount).toBe(3); // 초기 + 2회 재시도
-    });
-  });
-
-  describe('searchPackages - 통합 검색 로직', () => {
-    it('coordinates 형식 입력 시 Sonatype API 우선 사용', async () => {
-      const mockSonatypeResponse = {
-        data: {
-          versions: [{ version: '3.2.0' }, { version: '3.1.5' }],
+          name: 'com.example:open',
+          version: '2.1',
+          type: 'maven',
+          metadata: { groupId: 'com.example', artifactId: 'open' },
         },
-      };
-
-      const mockClient = {
-        get: vi.fn().mockResolvedValue(mockSonatypeResponse),
-      };
-      (downloader as any).client = mockClient;
-
-      const results = await downloader.searchPackages('org.springframework.boot:spring-boot');
-
-      expect(results).toHaveLength(2);
-      expect(results[0].name).toBe('org.springframework.boot:spring-boot');
-      expect(results[0].version).toBe('3.2.0');
-
-      // Sonatype API 호출 확인
-      expect(mockClient.get).toHaveBeenCalledWith(
-        expect.stringContaining('central.sonatype.com'),
-        expect.any(Object)
-      );
-    });
-
-    it('Sonatype API 실패 시 Search API로 fallback', async () => {
-      const mockClient = {
-        get: vi.fn().mockRejectedValue(new Error('504 Gateway Timeout')),
-        post: vi.fn().mockResolvedValue({
-          data: {
-            components: [
-              {
-                namespace: 'org.springframework.boot',
-                name: 'spring-boot',
-                latestVersionInfo: { version: '3.2.0' },
-                nsPopularityAppCount: 500000,
-              },
-            ],
-            totalResultCount: 1,
-          },
-        }),
-      };
-      (downloader as any).client = mockClient;
-
-      const results = await downloader.searchPackages('org.springframework.boot:spring-boot');
-
-      expect(results).toHaveLength(1);
-      expect(results[0].name).toBe('org.springframework.boot:spring-boot');
-      expect(results[0].metadata?.popularityCount).toBe(500000);
-      // Sonatype API 시도 확인
-      expect(mockClient.get).toHaveBeenCalled();
-      // Search API fallback 확인
-      expect(mockClient.post).toHaveBeenCalled();
-    });
-
-    it('keyword 형식 입력 시 Search API 직접 사용', async () => {
-      const mockClient = {
-        post: vi.fn().mockResolvedValue({
-          data: {
-            components: [
-              {
-                namespace: 'org.springframework.boot',
-                name: 'spring-boot',
-                latestVersionInfo: { version: '3.2.0' },
-                nsPopularityAppCount: 500000,
-              },
-            ],
-            totalResultCount: 1,
-          },
-        }),
-      };
-      (downloader as any).client = mockClient;
-
-      const results = await downloader.searchPackages('spring-boot');
-
-      expect(results).toHaveLength(1);
-      expect(results[0].metadata?.popularityCount).toBe(500000);
-      // Search API 호출 확인 (POST 메서드)
-      expect(mockClient.post).toHaveBeenCalledWith(
-        expect.stringContaining('central.sonatype.com'),
-        expect.any(Object),
-        expect.any(Object)
-      );
-    });
-
-    it('검색 오류 원인을 보존해 renderer에서 인증서 오류를 구분할 수 있다', async () => {
-      const certificateError = Object.assign(new Error('self signed certificate in certificate chain'), {
-        code: 'SELF_SIGNED_CERT_IN_CHAIN',
-      });
-      const mockClient = { post: vi.fn().mockRejectedValue(certificateError) };
-      (downloader as any).client = mockClient;
-      await expect(downloader.searchPackages('deequ')).rejects.toMatchObject({
-        cause: certificateError,
+        {
+          name: 'org.example:open-api',
+          version: '1.0',
+          type: 'maven',
+          metadata: { groupId: 'org.example', artifactId: 'open-api' },
+        },
+      ]);
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(get).toHaveBeenCalledWith(primary, {
+        params: { q: 'open', rows: 20, wt: 'json' },
+        timeout: 3000,
       });
     });
 
-    it('모든 API 실패 시 명확한 에러 메시지', async () => {
-      const mockClient = {
-        post: vi.fn().mockRejectedValue({ response: { status: 504 } }),
-      };
-      (downloader as any).client = mockClient;
+    it.each([
+      { response: { status: 403 } },
+      { response: { status: 504 } },
+      { code: 'ECONNABORTED' },
+      { code: 'ENOTFOUND' },
+    ])('첫 요청 실패 시 다른 공개 검색 API로 전환한다 (%j)', async (error) => {
+      get.mockRejectedValueOnce(error).mockResolvedValueOnce(response(result));
+      expect(await downloader.searchPackages('open')).toMatchObject([{ name: 'com.example:open' }]);
+      expect(get.mock.calls.map(([url]) => url)).toEqual([primary, secondary]);
+      expect(get.mock.calls[1][1].params).toEqual(get.mock.calls[0][1].params);
+    });
 
-      try {
-        await downloader.searchPackages('spring-boot');
-        expect.fail('Expected error to be thrown');
-      } catch (error) {
-        expect(error).toBeInstanceOf(Error);
-        const message = (error as Error).message;
-        expect(message).toContain('Maven 검색 실패');
+    it('정상적인 빈 결과는 다시 조회하지 않는다', async () => {
+      get.mockResolvedValueOnce(response());
+      expect(await downloader.searchPackages('nonexistent')).toEqual([]);
+      expect(get).toHaveBeenCalledTimes(1);
+    });
+
+    it('HTML 차단 페이지가 200으로 와도 다른 API를 사용한다', async () => {
+      get
+        .mockResolvedValueOnce({ data: '<html>blocked</html>' })
+        .mockResolvedValueOnce(response(result));
+      expect(await downloader.searchPackages('open')).toMatchObject([{ version: '2.1' }]);
+      expect(get).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([null, { g: 'test', a: 'open' }, { a: 'open', latestVersion: '1' }])(
+      '잘못된 검색 응답을 정상 0건으로 처리하지 않는다 (%j)',
+      async (doc) => {
+        get.mockResolvedValue(response(doc));
+        await expect(
+          downloader.searchPackages('open').catch(toQueryFailure)
+        ).resolves.toMatchObject({
+          code: 'INVALID_RESPONSE',
+        });
+        expect(get).toHaveBeenCalledTimes(2);
       }
+    );
+
+    it('양쪽에서 403이면 실제 HTTP 상태와 원인을 보존한다', async () => {
+      const forbidden = { response: { status: 403 } };
+      get.mockRejectedValue(forbidden);
+      const search = downloader.searchPackages('open');
+      await expect(search).rejects.toMatchObject({
+        cause: forbidden,
+        message: expect.stringMatching(/Maven 검색 실패.*HTTP 403/s),
+      });
+      await expect(search.catch(toQueryFailure)).resolves.toMatchObject({
+        code: 'HTTP',
+        status: 403,
+      });
+      expect(get).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      [{ code: 'SELF_SIGNED_CERT_IN_CHAIN' }, 'TLS_CERTIFICATE'],
+      [{ response: { status: 429 } }, 'HTTP'],
+      [{ response: { status: 400 } }, 'HTTP'],
+    ] as const)(
+      '인증서 오류, 요청 제한, 잘못된 쿼리는 재시도하지 않는다 (%j)',
+      async (error, code) => {
+        get.mockRejectedValue(error);
+        const search = downloader.searchPackages('open');
+        await expect(search).rejects.toMatchObject({ cause: error });
+        await expect(search.catch(toQueryFailure)).resolves.toMatchObject({ code });
+        expect(get).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    it('Central 좌표는 저장소의 메타데이터에서 버전을 최신순으로 조회한다', async () => {
+      get.mockResolvedValueOnce({
+        data: '<metadata><versioning><versions><version>1.0</version><version>2.1</version></versions></versioning></metadata>',
+      });
+      expect(await downloader.searchPackages(' com.example : open ')).toMatchObject([
+        { name: 'com.example:open', version: '2.1' },
+        { name: 'com.example:open', version: '1.0' },
+      ]);
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(get.mock.calls[0][0]).toBe(
+        'https://repo1.maven.org/maven2/com/example/open/maven-metadata.xml'
+      );
+    });
+
+    it('메타데이터가 없으면 정확한 좌표로만 버전을 검색한다', async () => {
+      get
+        .mockRejectedValueOnce({ response: { status: 404 } })
+        .mockResolvedValueOnce(response({ v: '2.1' }));
+      expect(await downloader.searchPackages('com.example:open')).toMatchObject([
+        { name: 'com.example:open', version: '2.1' },
+      ]);
+      expect(get.mock.calls[1][1].params).toMatchObject({
+        q: 'g:"com.example" AND a:"open"',
+        core: 'gav',
+      });
+    });
+
+    it.each(['', 'example:', 'example:..', 'example:../other', ':artifact'])(
+      '비어 있거나 잘못된 좌표는 저장소에 요청하지 않는다 (%s)',
+      async (query) => {
+        expect(await downloader.searchPackages(query)).toEqual([]);
+        expect(get).not.toHaveBeenCalled();
+      }
+    );
+
+    it('좌표 조회의 인증서 오류를 검색 API 성공으로 숨기지 않는다', async () => {
+      const error = { code: 'SELF_SIGNED_CERT_IN_CHAIN' };
+      get.mockRejectedValue(error);
+      await expect(downloader.searchPackages('example:open')).rejects.toMatchObject({
+        cause: error,
+      });
+      expect(get).toHaveBeenCalledTimes(1);
+    });
+
+    it('외부 저장소의 키워드나 실패한 좌표를 Central로 보내지 않는다', async () => {
+      const repository = 'https://repo.example.test/releases';
+      await expect(downloader.searchPackages('open', repository)).rejects.toThrow(
+        'groupId:artifactId'
+      );
+      await expect(downloader.searchPackages('example:', repository)).rejects.toThrow(
+        'groupId:artifactId'
+      );
+      get.mockRejectedValueOnce({ response: { status: 403 } });
+      await expect(downloader.searchPackages('example:open', repository)).rejects.toThrow();
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(get.mock.calls[0][0]).toBe(repository + '/example/open/maven-metadata.xml');
     });
   });
 });

@@ -635,6 +635,13 @@ DEPS_SMUGGLER_NATIVE_MAVEN_PROJECT=1 bash scripts/verify-worktree.sh \
 
 [검색 오류와 재시도](search-errors.md)의 명령으로 오류 분류·HTTP 상태/파싱/15초 중단·IPC 핸들러와 facade 전달·입력 경쟁 상태·버전 대체 안내를 검증합니다. `useWizardSearchFlow.async.test.tsx`는 실제 service/facade를 사용하는 훅에서 새 입력 전후의 늦은 성공/실패, 환경 변경, 초기화, Enter 중복 방지와 버전 재시도를 검사합니다. E2E는 mock Electron API 및 HTTP 응답을 사용하며 실제 사용자 네트워크 연결 자체를 검증하지 않습니다.
 
+Maven 검색은 아래 명령으로 확인합니다. 첫 명령은 공개 검색 API의 403·시간 초과·HTML 응답에서 대체 주소로 전환하는지, 정상 0건과 인증서 오류·429를 재요청하지 않는지, 외부 저장소 선택을 유지하는지 검사합니다. 두 번째 명령은 실제 Maven Central에서 검색·빈 결과·버전 목록을 확인합니다. 외부 서비스의 403을 강제로 발생시키지는 않습니다.
+
+```bash
+bash scripts/verify-worktree.sh src/core/downloaders/maven.test.ts src/core/shared/maven-repositories.integration.test.ts
+INTEGRATION_TEST=true bash scripts/verify-worktree.sh src/core/downloaders/maven.integration.test.ts -t '검색|버전 목록 조회'
+```
+
 ### 설정 캐시 통계 (#182)
 
 `cache-stats.test.ts`는 동시 요청 공유, 변경 없는 통계 재사용, 집계 도중 무효화·재집계, 실패 후 재시도, 비동기 파일 순회와 삭제·권한 오류를 검증합니다. `package-cache-stats.integration.test.ts`는 임시 디렉터리와 실제 pip/Maven/Conda 저장·삭제·만료 경로를 사용하고 HTTP만 대체합니다. 메모리 항목 수는 계속 갱신하며 Conda 통계에서 큰 repodata 본문을 읽지 않는 것도 확인합니다.
