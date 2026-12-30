@@ -2,7 +2,7 @@
 
 ## 개요
 
-이 저장소는 Vitest 기반 단위/통합 테스트와 Playwright 기반 기본 E2E 회귀 세트를 함께 운용합니다. CI는 GitHub Actions에서 테스트·빌드·CLI 스모크, 린트, 타입 체크, Playwright E2E, 커버리지를 별도 잡으로 실행합니다.
+이 저장소는 Vitest 기반 단위/통합 테스트와 Playwright 기반 기본 E2E 회귀 세트를 함께 운용합니다. CI는 GitHub Actions에서 테스트·빌드·CLI 스모크, 린트, 타입 체크, Playwright E2E, 커버리지를 별도 잡으로 실행합니다. 고정된 Playwright 1.57.0은 Ubuntu 26.04에서 Chromium 의존성을 설치할 수 없어 E2E 작업만 Ubuntu 24.04에서 실행합니다.
 
 ## 로컬 검증 명령
 
@@ -635,7 +635,7 @@ DEPS_SMUGGLER_NATIVE_MAVEN_PROJECT=1 bash scripts/verify-worktree.sh \
 
 [검색 오류와 재시도](search-errors.md)의 명령으로 오류 분류·HTTP 상태/파싱/15초 중단·IPC 핸들러와 facade 전달·입력 경쟁 상태·버전 대체 안내를 검증합니다. `useWizardSearchFlow.async.test.tsx`는 실제 service/facade를 사용하는 훅에서 새 입력 전후의 늦은 성공/실패, 환경 변경, 초기화, Enter 중복 방지와 버전 재시도를 검사합니다. E2E는 mock Electron API 및 HTTP 응답을 사용하며 실제 사용자 네트워크 연결 자체를 검증하지 않습니다.
 
-Maven 검색은 아래 명령으로 확인합니다. 첫 명령은 공개 검색 API의 403·시간 초과·HTML 응답에서 대체 주소로 전환하는지, 정상 0건과 인증서 오류·429를 재요청하지 않는지, 외부 저장소 선택을 유지하는지 검사합니다. 두 번째 명령은 실제 Maven Central에서 검색·빈 결과·버전 목록을 확인합니다. 외부 서비스의 403을 강제로 발생시키지는 않습니다.
+Maven 검색은 아래 명령으로 확인합니다. 첫 명령은 공개 검색 API의 403·시간 초과·HTML 응답에서 대체 주소로 전환하는지, 정상 0건과 인증서 오류·429를 재요청하지 않는지, 외부 저장소 선택을 유지하는지 검사합니다. 검색어가 오류 분류에 영향을 주지 않는지, 대체 버전 응답의 좌표가 요청과 일치하는지도 확인합니다. 두 번째 명령은 실제 Maven Central에서 검색·빈 결과·버전 목록을 확인합니다. 외부 서비스의 403을 강제로 발생시키지는 않습니다.
 
 ```bash
 bash scripts/verify-worktree.sh src/core/downloaders/maven.test.ts src/core/shared/maven-repositories.integration.test.ts

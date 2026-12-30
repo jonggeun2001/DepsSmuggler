@@ -198,7 +198,8 @@ jobs:
 
   e2e:
     name: Playwright E2E
-    runs-on: ubuntu-latest
+    # Playwright 1.57 does not have a Chromium dependency manifest for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout code
