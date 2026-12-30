@@ -226,7 +226,7 @@ if (expectedMd5) await downloader.verifyChecksum(filePath, expectedMd5, 'md5');
 
 | 메서드 | 파라미터 | 반환값 | 설명 |
 |--------|----------|--------|------|
-| `searchPackages` | query: string | Promise<PackageInfo[]> | Central 키워드 검색 또는 추가 저장소의 좌표 검색 |
+| `searchPackages` | query: string | Promise<PackageInfo[]> | Central 키워드·좌표 검색 또는 추가 저장소의 좌표 검색 |
 | `getVersions` | packageName: string (groupId:artifactId) | Promise<string[]> | 아티팩트 버전 목록 조회 |
 | `getPackageMetadata` | name: string, version: string | Promise<PackageInfo> | 아티팩트 메타데이터 조회 |
 | `downloadPackage` | info: PackageInfo, destPath, onProgress?, _options? | Promise<string> | 아티팩트 다운로드 (jar, pom, 체크섬 포함) |
@@ -313,7 +313,7 @@ POM 파일은 모든 아티팩트에서 필수입니다. 일반 JAR를 받은 �
 
 `testMavenRepositoryConnection(url)`은 설정/추가 화면의 연결 테스트용입니다. URL 검증 후 입력한 주소만 조회하며 저장소 목록을 순회하지 않습니다. 성공/HTTP 상태와 사용자용 오류 메시지를 반환하고, 10초 제한 및 최대 5회 리디렉션을 적용합니다. 본문이 필요 없으므로 `decompress: false`로 자동 압축 해제를 끄고 응답 스트림은 헤더 수신 직후 닫습니다. 이 결과는 접속 확인이며 아티팩트 검색·형식 검증 결과가 아닙니다.
 
-`searchPackages(query, repositoryUrl?)`, `getVersions(name, repositoryUrl?)`는 선택한 저장소를 조회합니다. 미지정 시 Central의 기존 검색 흐름을 유지하고, 외부 저장소에서는 `groupId:artifactId` 좌표와 `maven-metadata.xml`을 사용합니다. Electron/CLI에서 이 메서드를 공유합니다.
+`searchPackages(query, repositoryUrl?)`, `getVersions(name, repositoryUrl?)`는 선택한 저장소를 조회합니다. 미지정 시 Maven Central을 사용하고, 외부 저장소에서는 `groupId:artifactId` 좌표와 `maven-metadata.xml`을 사용합니다. Electron/CLI에서 이 메서드를 공유합니다.
 
 다운로드는 `PackageInfo.metadata.mavenRepository`(또는 직접 아티팩트 API의 `MavenDownloadOptions.repositoryUrl`)를 사용합니다. 미지정 시 Central만, 외부 저장소 지정 시 해당 저장소 다음 Central만 조회합니다. `settings.json.mavenRepositories`는 UI에서 선택할 주소록이며 코어 조회는 이 목록을 읽지 않습니다. 패키지별 저장소를 유지해 다른 패키지의 URL을 조회하지 않으며, 의존성 해결 세션의 캐시 키도 조회 저장소를 구분합니다.
 
@@ -373,32 +373,24 @@ packages/flink-metrics-1.20.5.pom
 
 ### 검색 결과 필드
 
-`searchPackages`는 Central을 선택하고 `groupId:artifactId` 좌표 입력이면 Sonatype의 `/api/internal/browse/component/versions`를 조회합니다. 좌표 조회 실패 시와 일반 키워드 입력 시에는 같은 호스트의 `/api/internal/browse/components`에 POST하여 인기도 순으로 검색합니다. `searchViaSearchApi`라는 내부 이름과 달리 이 키워드 경로는 search.maven.org가 아닙니다:
+GUI와 CLI의 `searchPackages`는 Maven Central 검색에 [공개 REST API](https://central.sonatype.org/search/rest-api-guide/)를 사용합니다. 웹사이트 내부 검색 요청이 HTTP 403으로 거부되던 문제를 해결하기 위해 두 [Maven 검색 주소](https://maven.apache.org/maven-indexer/search-backend-smo/apidocs/constant-values.html)를 사용합니다.
+
+- 키워드는 `search.maven.org/solrsearch/select`에 GET으로 요청합니다. 첫 요청의 제한 시간은 3초입니다. 복구 가능한 오류가 발생하면 `central.sonatype.com/solrsearch/select`에 같은 쿼리로 한 번 더 요청하며 제한 시간은 10초입니다.
+- 검색 결과는 API 순서대로 최대 20건을 요청합니다. `g`와 `a`를 합쳐 이름을 만들고 버전은 `latestVersion` 또는 `v`를 사용합니다. 공개 응답에는 앱 사용 수가 없어 인기도 지표를 표시하지 않습니다.
+- `groupId:artifactId`는 저장소의 `maven-metadata.xml`에서 버전을 읽습니다. XML에 그룹이나 아티팩트가 명시된 경우 요청과 일치하는지 확인하고 `versioning/versions/version`만 읽습니다. [Maven 버전 정렬 규칙](https://maven.apache.org/pom.html#version-order-specification)에 따라 `RELEASE`·`Final`·`GA`를 정식판으로 취급합니다. 숫자 버전이 같으면 정식판이 RC·베타 등 사전 출시판보다 앞에 옵니다. 예를 들어 `1.0`과 `1.0.0`은 숫자 부분이 같으므로 `1.0-RC2`가 `1.0.0-RC1`보다 앞에 옵니다. Central은 버전별 결과를 반환합니다. 메타데이터 조회에서 복구 가능한 오류가 발생하면 두 검색 주소에 정확한 좌표로 버전을 조회합니다(최대 100건). 응답에 요청한 그룹·아티팩트와 다른 항목이 섞이거나 좌표가 빠지면 해당 응답을 거부합니다. 외부 저장소는 선택한 주소에서만 조회하고 첫 버전 한 건을 반환합니다.
 
 ```typescript
 interface PackageInfo {
-  name: string;           // groupId:artifactId
-  version: string;        // 최신 버전
+  name: string; // groupId:artifactId
+  version: string;
   type: 'maven';
-  metadata: {
-    groupId: string;
-    artifactId: string;
-    popularityCount?: number;  // 사용하는 앱 수 (인기도)
-  };
+  metadata: { groupId: string; artifactId: string };
 }
 ```
 
-**참고**: 키워드 검색은 최대 20개를 요청합니다. 좌표 검색은 해당 아티팩트의 버전 배열을 반환하며 인기 지표를 포함하지 않습니다.
-
 ### 에러 처리
 
-검색 실패 시 에러 유형별로 다른 메시지가 표시됩니다:
-
-| 에러 유형 | 원인 | 메시지 |
-|-----------|------|--------|
-| 타임아웃 | API 응답 지연 | "API 요청 시간이 초과되었습니다." |
-| 네트워크 오류 | 연결 불가 | "네트워크에 연결할 수 없습니다." |
-| 기타 | API 오류 등 | "central.sonatype.com API에 연결할 수 없습니다." |
+Central에서 HTTP 403·404·408·5xx, 연결 실패, 시간 초과 또는 잘못된 응답을 받으면 다음 조회 경로를 시도합니다. 총 건수가 양수인데 첫 페이지가 비어 있으면 잘못된 응답입니다. 정상 0건, 인증서 오류, 요청 제한(429)은 다른 주소로 재요청하지 않습니다. 마지막 요청도 실패하면 [검색 오류와 재시도](search-errors.md)에 따라 오류 종류와 HTTP 상태를 전달합니다.
 
 ### 사용 예시
 ```typescript
@@ -406,7 +398,8 @@ import { getMavenDownloader } from './core/downloaders/maven';
 
 const downloader = getMavenDownloader();
 const results = await downloader.searchPackages('spring-core');
-// results[0].metadata.popularityCount로 인기도 확인 가능
+// 예시 좌표를 직접 입력해 버전별 결과 조회
+const versions = await downloader.searchPackages('org.springframework:spring-core');
 
 // 아티팩트와 POM 및 조회 가능한 SHA1 companion 파일 다운로드
 const result = await downloader.downloadPackage(
