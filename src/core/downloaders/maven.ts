@@ -175,7 +175,8 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
       if (error instanceof QueryRequestError) throw error;
       const failure = toQueryFailure(error);
       logger.error('Maven 아티팩트 검색 실패', { query, failure });
-      throw Object.assign(new Error(`Maven 검색 실패: ${query}\n${failure.message}`), {
+      throw Object.assign(new QueryRequestError(failure.code, failure.status), {
+        message: `Maven 검색 실패: ${query}\n${failure.message}`,
         cause: error,
       });
     }
@@ -283,8 +284,9 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
     const versions = await this.searchCentral(
       { q: `g:"${groupId}" AND a:"${artifactId}"`, core: 'gav', rows: 100 },
       (doc) => {
-        if (typeof doc.v !== 'string' || !doc.v.trim())
+        if (doc.g !== groupId || doc.a !== artifactId || typeof doc.v !== 'string' || !doc.v.trim()) {
           throw new QueryRequestError('INVALID_RESPONSE');
+        }
         return doc.v;
       }
     );

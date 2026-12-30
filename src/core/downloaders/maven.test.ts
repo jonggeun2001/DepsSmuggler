@@ -243,9 +243,9 @@ describe('MavenDownloader 클래스 메서드 테스트', () => {
           data: {
             response: {
               docs: [
-                { v: '2.10.1' },
-                { v: '2.10.0' },
-                { v: '2.9.1' },
+                { g: 'com.google.code.gson', a: 'gson', v: '2.10.1' },
+                { g: 'com.google.code.gson', a: 'gson', v: '2.10.0' },
+                { g: 'com.google.code.gson', a: 'gson', v: '2.9.1' },
               ],
             },
           },
@@ -468,6 +468,18 @@ describe('Maven 검색 경로와 오류 처리', () => {
       }
     );
 
+    it('검색어에 timeout이 포함돼도 429 오류 분류를 유지한다', async () => {
+      const error = { response: { status: 429 } };
+      get.mockRejectedValue(error);
+      const search = downloader.searchPackages('example:timeout');
+      await expect(search).rejects.toMatchObject({ cause: error });
+      await expect(search.catch(toQueryFailure)).resolves.toMatchObject({
+        code: 'HTTP',
+        status: 429,
+      });
+      expect(get).toHaveBeenCalledTimes(1);
+    });
+
     it('Central 좌표는 저장소의 메타데이터에서 버전을 최신순으로 조회한다', async () => {
       get.mockResolvedValueOnce({
         data: '<metadata><versioning><versions><version>1.0</version><version>2.1</version></versions></versioning></metadata>',
@@ -485,13 +497,39 @@ describe('Maven 검색 경로와 오류 처리', () => {
     it('메타데이터가 없으면 정확한 좌표로만 버전을 검색한다', async () => {
       get
         .mockRejectedValueOnce({ response: { status: 404 } })
-        .mockResolvedValueOnce(response({ v: '2.1' }));
+        .mockResolvedValueOnce(response({ g: 'com.example', a: 'open', v: '2.1' }));
       expect(await downloader.searchPackages('com.example:open')).toMatchObject([
         { name: 'com.example:open', version: '2.1' },
       ]);
       expect(get.mock.calls[1][1].params).toMatchObject({
         q: 'g:"com.example" AND a:"open"',
         core: 'gav',
+      });
+    });
+
+    it.each([
+      { g: 'other', a: 'open', v: '9.9' },
+      { g: 'com.example', a: 'other', v: '9.9' },
+      { v: '9.9' },
+    ])('대체 버전 응답의 좌표가 다르거나 누락되면 다른 검색 API를 조회한다 (%j)', async (doc) => {
+      get
+        .mockRejectedValueOnce({ response: { status: 403 } })
+        .mockResolvedValueOnce(response(doc))
+        .mockResolvedValueOnce(response({ g: 'com.example', a: 'open', v: '2.1' }));
+      expect(await downloader.searchPackages('com.example:open')).toMatchObject([
+        { name: 'com.example:open', version: '2.1' },
+      ]);
+      expect(get.mock.calls.slice(1).map(([url]) => url)).toEqual([primary, secondary]);
+    });
+
+    it('마지막 대체 응답에도 다른 좌표가 섞이면 버전 목록을 거부한다', async () => {
+      get
+        .mockRejectedValueOnce({ response: { status: 404 } })
+        .mockResolvedValue(
+          response({ g: 'example', a: 'open', v: '1.0' }, { g: 'other', a: 'open', v: '9.9' })
+        );
+      await expect(downloader.getVersions('example:open')).rejects.toMatchObject({
+        failure: { code: 'INVALID_RESPONSE' },
       });
     });
 
