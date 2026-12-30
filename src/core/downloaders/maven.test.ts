@@ -588,6 +588,41 @@ describe('Maven 검색 경로와 오류 처리', () => {
       }
     );
 
+    it('숫자 버전의 끝자리 0 개수가 달라도 출시 후보의 순번으로 비교한다', async () => {
+      get.mockResolvedValue({
+        data: `<metadata><versioning><versions>
+          <version>1.0.0-RC1</version><version>1.0-RC2</version>
+        </versions></versioning></metadata>`,
+      });
+      expect(await downloader.getVersions('example:open')).toEqual(['1.0-RC2', '1.0.0-RC1']);
+      expect(
+        await downloader.searchPackages('example:open', 'https://repo.example.test/releases')
+      ).toMatchObject([{ name: 'example:open', version: '1.0-RC2' }]);
+    });
+
+    it('숫자 버전을 먼저 비교하고 같은 버전은 한정자와 순번으로 정렬한다', () => {
+      const ordered = [
+        '1.0.1-beta',
+        '1.0-sp1',
+        '1.0.0.Final',
+        '1-SNAPSHOT',
+        '1.0-RC10',
+        '1.0.0.CR2',
+        '1.0-M1',
+        '1.0-beta1',
+        '1.0.0-alpha2',
+        '0.9.9',
+      ];
+      for (let i = 0; i < ordered.length; i++) {
+        for (let j = i + 1; j < ordered.length; j++) {
+          expect(downloader['compareVersions'](ordered[i], ordered[j])).toBeGreaterThan(0);
+          expect(downloader['compareVersions'](ordered[j], ordered[i])).toBeLessThan(0);
+        }
+      }
+      expect(downloader['compareVersions']('1.0.0-RC2', '1.0.cr2')).toBe(0);
+      expect(downloader['compareVersions']('1.0.GA', '1.0.0')).toBe(0);
+    });
+
     it('단일 버전을 숫자로 변환하지 않고 그대로 유지한다', async () => {
       get.mockResolvedValueOnce({
         data: '<metadata><versioning><versions><version>1.00</version></versions></versioning></metadata>',

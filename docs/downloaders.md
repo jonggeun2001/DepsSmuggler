@@ -377,7 +377,7 @@ GUI와 CLI의 `searchPackages`는 Maven Central 검색에 [공개 REST API](http
 
 - 키워드는 `search.maven.org/solrsearch/select`에 GET으로 요청합니다. 첫 요청의 제한 시간은 3초입니다. 복구 가능한 오류가 발생하면 `central.sonatype.com/solrsearch/select`에 같은 쿼리로 한 번 더 요청하며 제한 시간은 10초입니다.
 - 검색 결과는 API 순서대로 최대 20건을 요청합니다. `g`와 `a`를 합쳐 이름을 만들고 버전은 `latestVersion` 또는 `v`를 사용합니다. 공개 응답에는 앱 사용 수가 없어 인기도 지표를 표시하지 않습니다.
-- `groupId:artifactId`는 저장소의 `maven-metadata.xml`에서 버전을 읽습니다. XML에 그룹이나 아티팩트가 명시된 경우 요청과 일치하는지 확인하고 `versioning/versions/version`만 읽습니다. [Maven 버전 정렬 규칙](https://maven.apache.org/pom.html#version-order-specification)에 따라 `RELEASE`·`Final`·`GA`를 정식판으로 취급합니다. 숫자 버전이 같으면 정식판이 RC·베타 등 사전 출시판보다 앞에 옵니다. Central은 버전별 결과를 반환합니다. 메타데이터 조회에서 복구 가능한 오류가 발생하면 두 검색 주소에 정확한 좌표로 버전을 조회합니다(최대 100건). 응답에 요청한 그룹·아티팩트와 다른 항목이 섞이거나 좌표가 빠지면 해당 응답을 거부합니다. 외부 저장소는 선택한 주소에서만 조회하고 첫 버전 한 건을 반환합니다.
+- `groupId:artifactId`는 저장소의 `maven-metadata.xml`에서 버전을 읽습니다. XML에 그룹이나 아티팩트가 명시된 경우 요청과 일치하는지 확인하고 `versioning/versions/version`만 읽습니다. [Maven 버전 정렬 규칙](https://maven.apache.org/pom.html#version-order-specification)에 따라 `RELEASE`·`Final`·`GA`를 정식판으로 취급합니다. 숫자 버전이 같으면 정식판이 RC·베타 등 사전 출시판보다 앞에 옵니다. 예를 들어 `1.0`과 `1.0.0`은 숫자 부분이 같으므로 `1.0-RC2`가 `1.0.0-RC1`보다 앞에 옵니다. Central은 버전별 결과를 반환합니다. 메타데이터 조회에서 복구 가능한 오류가 발생하면 두 검색 주소에 정확한 좌표로 버전을 조회합니다(최대 100건). 응답에 요청한 그룹·아티팩트와 다른 항목이 섞이거나 좌표가 빠지면 해당 응답을 거부합니다. 외부 저장소는 선택한 주소에서만 조회하고 첫 버전 한 건을 반환합니다.
 
 ```typescript
 interface PackageInfo {

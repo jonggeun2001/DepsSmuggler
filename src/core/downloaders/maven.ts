@@ -62,7 +62,17 @@ function canTryNextSearchApi(error: unknown): boolean {
   );
 }
 
-// 기본 버전과 정식판 별칭을 0으로 맞춰 다음 패치 번호가 한정자보다 우선하게 한다.
+const mavenVersionCollator = new Intl.Collator('en', { numeric: true });
+
+function splitMavenVersion(version: string) {
+  const base = version.match(/^\d+(?:\.\d+)*/)?.[0] ?? '';
+  return {
+    numbers: base ? base.split('.') : [],
+    qualifiers: version.slice(base.length).toLowerCase().match(/\d+|[^\d._-]+/g) ?? [],
+  };
+}
+
+// 정식판을 기준으로 사전 출시판은 음수, 서비스 팩과 후속 빌드는 양수로 비교한다.
 function mavenPartOrder(part: string): number {
   if (/^0+$/.test(part) || /^(?:release|final|ga)$/.test(part)) return 0;
   if (/^\d+$/.test(part)) return 3;
@@ -800,19 +810,26 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
 
   /** 검색 결과의 숫자 버전과 Maven의 공통 한정자를 비교한다. */
   private compareVersions(a: string, b: string): number {
-    const tokenize = (version: string) => version.toLowerCase().match(/\d+|[^\d._-]+/g) ?? [];
-    const left = tokenize(a);
-    const right = tokenize(b);
-    for (let i = 0; i < Math.max(left.length, right.length); i++) {
-      const x = left[i] ?? '0';
-      const y = right[i] ?? '0';
+    const left = splitMavenVersion(a);
+    const right = splitMavenVersion(b);
+
+    // 1.0과 1.0.0의 숫자 부분을 같게 맞춘 뒤 RC 등의 한정자를 비교한다.
+    for (let i = 0; i < Math.max(left.numbers.length, right.numbers.length); i++) {
+      const x = left.numbers[i] ?? '0';
+      const y = right.numbers[i] ?? '0';
+      const compared = mavenVersionCollator.compare(x, y);
+      if (compared) return compared;
+    }
+    for (let i = 0; i < Math.max(left.qualifiers.length, right.qualifiers.length); i++) {
+      const x = left.qualifiers[i] ?? '0';
+      const y = right.qualifiers[i] ?? '0';
       if (x === y) continue;
       const rankX = mavenPartOrder(x);
       const rankY = mavenPartOrder(y);
       if (rankX !== rankY) return rankX - rankY;
       // 같은 순위의 별칭은 동등하게 처리하고 숫자와 사용자 한정자는 값으로 비교한다.
       if (rankX > 1) {
-        const compared = x.localeCompare(y, 'en', { numeric: true });
+        const compared = mavenVersionCollator.compare(x, y);
         if (compared) return compared;
       }
     }
