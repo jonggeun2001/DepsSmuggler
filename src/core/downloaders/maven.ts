@@ -253,7 +253,7 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
       timeout: 10000,
     });
 
-    const versions = this.parseMetadataXml(response.data);
+    const versions = this.parseMetadataXml(response.data, groupId, artifactId);
 
     // 버전 정렬 (최신순)
     return versions.sort((a, b) => this.compareVersions(b, a));
@@ -262,19 +262,28 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
   /**
    * maven-metadata.xml 파싱
    */
-  private parseMetadataXml(xml: string): string[] {
-    if (typeof xml !== 'string' || !/<metadata(?:\s|>)/.test(xml) || XMLValidator.validate(xml) !== true) {
+  private parseMetadataXml(xml: string, groupId: string, artifactId: string): string[] {
+    if (typeof xml !== 'string' || XMLValidator.validate(xml) !== true) {
       throw new QueryRequestError('INVALID_RESPONSE');
     }
-    const versionRegex = /<version>([^<]+)<\/version>/g;
-    const versions: string[] = [];
-    let match;
-
-    while ((match = versionRegex.exec(xml)) !== null) {
-      versions.push(match[1]);
+    const { metadata } = new XMLParser({ parseTagValue: false, processEntities: false }).parse(xml);
+    if (metadata === '') return [];
+    if (
+      !metadata ||
+      typeof metadata !== 'object' ||
+      Array.isArray(metadata) ||
+      (metadata.groupId !== undefined && metadata.groupId !== groupId) ||
+      (metadata.artifactId !== undefined && metadata.artifactId !== artifactId)
+    ) {
+      throw new QueryRequestError('INVALID_RESPONSE');
     }
 
-    return versions;
+    const values: unknown = metadata.versioning?.versions?.version;
+    if (values === undefined) return [];
+    return (Array.isArray(values) ? values : [values]).map((version) => {
+      if (typeof version !== 'string' || !version.trim()) throw new QueryRequestError('INVALID_RESPONSE');
+      return version;
+    });
   }
 
   /**
@@ -767,10 +776,11 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
    */
   private compareVersions(a: string, b: string): number {
     const normalize = (v: string) =>
-      v.split(/[.-]/).map((p) => {
-        const num = parseInt(p, 10);
-        return isNaN(num) ? p : num;
-      });
+      v
+        .replace(/(\d)([a-z])/gi, '$1-$2')
+        .split(/[.-]/)
+        .map((part) => (/^\d+$/.test(part) ? Number(part) : part.toLowerCase()));
+    const prerelease = /^(?:alpha|beta|milestone|rc|cr|snapshot|preview|ea|a|b|m)\d*$/;
 
     const partsA = normalize(a);
     const partsB = normalize(b);
@@ -784,7 +794,10 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
       } else {
         const strA = String(partA);
         const strB = String(partB);
-        if (strA !== strB) return strA.localeCompare(strB);
+        const preA = prerelease.test(strA);
+        const preB = prerelease.test(strB);
+        if (preA !== preB) return preA ? -1 : 1;
+        if (strA !== strB) return strA.localeCompare(strB, 'en', { numeric: true });
       }
     }
     return 0;

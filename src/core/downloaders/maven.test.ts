@@ -187,7 +187,7 @@ describe('MavenDownloader 클래스 메서드 테스트', () => {
           </versioning>
         </metadata>`;
 
-      const versions = (downloader as any).parseMetadataXml(xml);
+      const versions = downloader['parseMetadataXml'](xml, 'com.google.code.gson', 'gson');
 
       expect(versions).toContain('2.9.0');
       expect(versions).toContain('2.10.0');
@@ -197,7 +197,7 @@ describe('MavenDownloader 클래스 메서드 테스트', () => {
 
     it('빈 XML에서 빈 배열 반환', () => {
       const xml = '<metadata></metadata>';
-      const versions = (downloader as any).parseMetadataXml(xml);
+      const versions = downloader['parseMetadataXml'](xml, 'com.google.code.gson', 'gson');
       expect(versions).toHaveLength(0);
     });
   });
@@ -492,6 +492,48 @@ describe('Maven 검색 경로와 오류 처리', () => {
       expect(get.mock.calls[0][0]).toBe(
         'https://repo1.maven.org/maven2/com/example/open/maven-metadata.xml'
       );
+    });
+
+    it.each([
+      '<groupId>other</groupId><artifactId>open</artifactId>',
+      '<groupId>example</groupId><artifactId>other</artifactId>',
+    ])('XML의 좌표가 다르면 정확한 좌표로 공개 API를 조회한다 (%s)', async (coordinates) => {
+      get
+        .mockResolvedValueOnce({
+          data: `<metadata>${coordinates}<versioning><versions><version>9.9</version></versions></versioning></metadata>`,
+        })
+        .mockResolvedValueOnce(response({ g: 'example', a: 'open', v: '1.0' }));
+      expect(await downloader.searchPackages('example:open')).toMatchObject([
+        { name: 'example:open', version: '1.0' },
+      ]);
+      expect(get.mock.calls[1][0]).toBe(primary);
+    });
+
+    it('XML의 버전 목록만 읽고 같은 숫자 버전의 정식판을 사전 출시판보다 앞에 둔다', async () => {
+      get.mockResolvedValueOnce({
+        data: `<metadata>
+          <groupId>example</groupId><artifactId>open</artifactId><version>9.9</version>
+          <versioning><versions>
+            <version>1.0.0-RC1</version><version>1.0.0</version><version>1.0.0-RC2</version>
+            <version>1.1.0-beta</version><version>0.9.0</version>
+          </versions></versioning>
+        </metadata>`,
+      });
+      const results = await downloader.searchPackages('example:open');
+      expect(results.map(({ version }) => version)).toEqual([
+        '1.1.0-beta',
+        '1.0.0',
+        '1.0.0-RC2',
+        '1.0.0-RC1',
+        '0.9.0',
+      ]);
+    });
+
+    it('단일 버전을 숫자로 변환하지 않고 그대로 유지한다', async () => {
+      get.mockResolvedValueOnce({
+        data: '<metadata><versioning><versions><version>1.00</version></versions></versioning></metadata>',
+      });
+      expect(await downloader.getVersions('example:open')).toEqual(['1.00']);
     });
 
     it('메타데이터가 없으면 정확한 좌표로만 버전을 검색한다', async () => {
