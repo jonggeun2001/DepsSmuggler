@@ -377,7 +377,7 @@ GUI와 CLI의 `searchPackages`는 Maven Central 검색에 [공개 REST API](http
 
 - 키워드는 `search.maven.org/solrsearch/select`에 GET으로 요청합니다. 첫 요청의 제한 시간은 3초입니다. 복구 가능한 오류가 발생하면 `central.sonatype.com/solrsearch/select`에 같은 쿼리로 한 번 더 요청하며 제한 시간은 10초입니다.
 - 검색 결과는 API 순서대로 최대 20건을 요청합니다. `g`와 `a`를 합쳐 이름을 만들고 버전은 `latestVersion` 또는 `v`를 사용합니다. 공개 응답에는 앱 사용 수가 없어 인기도 지표를 표시하지 않습니다.
-- `groupId:artifactId`는 저장소의 `maven-metadata.xml`에서 버전을 읽습니다. XML에 그룹이나 아티팩트가 명시된 경우 요청과 일치하는지 확인하고 `versioning/versions/version`만 읽습니다. 숫자 버전이 같으면 정식판이 RC·베타 등 사전 출시판보다 앞에 옵니다. Central은 버전별 결과를 반환합니다. 메타데이터 조회에서 복구 가능한 오류가 발생하면 두 검색 주소에 정확한 좌표로 버전을 조회합니다(최대 100건). 응답에 요청한 그룹·아티팩트와 다른 항목이 섞이거나 좌표가 빠지면 해당 응답을 거부합니다. 외부 저장소는 선택한 주소에서만 조회하고 첫 버전 한 건을 반환합니다.
+- `groupId:artifactId`는 저장소의 `maven-metadata.xml`에서 버전을 읽습니다. XML에 그룹이나 아티팩트가 명시된 경우 요청과 일치하는지 확인하고 `versioning/versions/version`만 읽습니다. [Maven 버전 정렬 규칙](https://maven.apache.org/pom.html#version-order-specification)에 따라 `RELEASE`·`Final`·`GA`를 정식판으로 취급합니다. 숫자 버전이 같으면 정식판이 RC·베타 등 사전 출시판보다 앞에 옵니다. Central은 버전별 결과를 반환합니다. 메타데이터 조회에서 복구 가능한 오류가 발생하면 두 검색 주소에 정확한 좌표로 버전을 조회합니다(최대 100건). 응답에 요청한 그룹·아티팩트와 다른 항목이 섞이거나 좌표가 빠지면 해당 응답을 거부합니다. 외부 저장소는 선택한 주소에서만 조회하고 첫 버전 한 건을 반환합니다.
 
 ```typescript
 interface PackageInfo {
@@ -390,7 +390,7 @@ interface PackageInfo {
 
 ### 에러 처리
 
-Central에서 HTTP 403·404·408·5xx, 연결 실패, 시간 초과 또는 잘못된 응답을 받으면 다음 조회 경로를 시도합니다. 정상 0건, 인증서 오류, 요청 제한(429)은 다른 주소로 재요청하지 않습니다. 마지막 요청도 실패하면 [검색 오류와 재시도](search-errors.md)에 따라 오류 종류와 HTTP 상태를 전달합니다.
+Central에서 HTTP 403·404·408·5xx, 연결 실패, 시간 초과 또는 잘못된 응답을 받으면 다음 조회 경로를 시도합니다. 총 건수가 양수인데 첫 페이지가 비어 있으면 잘못된 응답입니다. 정상 0건, 인증서 오류, 요청 제한(429)은 다른 주소로 재요청하지 않습니다. 마지막 요청도 실패하면 [검색 오류와 재시도](search-errors.md)에 따라 오류 종류와 HTTP 상태를 전달합니다.
 
 ### 사용 예시
 ```typescript

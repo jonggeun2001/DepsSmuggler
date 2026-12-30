@@ -26,6 +26,7 @@ export interface MavenDownloadOptions extends DownloadControlOptions {
 
 // Maven Central Search API 응답 타입
 interface MavenSearchResponse {
+  responseHeader?: { status: number };
   response: {
     numFound: number;
     docs: MavenArtifact[];
@@ -59,6 +60,19 @@ function canTryNextSearchApi(error: unknown): boolean {
     status === 408 ||
     (status !== undefined && status >= 500)
   );
+}
+
+// 기본 버전과 정식판 별칭을 0으로 맞춰 다음 패치 번호가 한정자보다 우선하게 한다.
+function mavenPartOrder(part: string): number {
+  if (/^0+$/.test(part) || /^(?:release|final|ga)$/.test(part)) return 0;
+  if (/^\d+$/.test(part)) return 3;
+  if (/^(?:alpha|a)$/.test(part)) return -5;
+  if (/^(?:beta|b)$/.test(part)) return -4;
+  if (/^(?:milestone|m|ea|preview)$/.test(part)) return -3;
+  if (/^(?:rc|cr)$/.test(part)) return -2;
+  if (part === 'snapshot') return -1;
+  if (part === 'sp') return 1;
+  return 2;
 }
 
 // 아티팩트 타입
@@ -217,7 +231,17 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
           timeout: url === this.searchUrl ? 3000 : 10000,
         });
         const docs = data?.response?.docs;
-        if (!Array.isArray(docs)) throw new QueryRequestError('INVALID_RESPONSE');
+        const count = data?.response?.numFound;
+        // 항상 첫 페이지를 요청하므로 총 건수가 양수이면 문서가 있어야 한다.
+        if (
+          (data?.responseHeader && data.responseHeader.status !== 0) ||
+          !Array.isArray(docs) ||
+          !Number.isSafeInteger(count) ||
+          count < docs.length ||
+          (count > 0 && docs.length === 0)
+        ) {
+          throw new QueryRequestError('INVALID_RESPONSE');
+        }
         return docs.map((doc) => {
           if (!doc || typeof doc !== 'object') throw new QueryRequestError('INVALID_RESPONSE');
           return parse(doc);
@@ -278,10 +302,13 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
       throw new QueryRequestError('INVALID_RESPONSE');
     }
 
-    const values: unknown = metadata.versioning?.versions?.version;
-    if (values === undefined) return [];
+    const list = metadata.versioning?.versions;
+    if (list === '') return [];
+    const values: unknown = list?.version;
     return (Array.isArray(values) ? values : [values]).map((version) => {
-      if (typeof version !== 'string' || !version.trim()) throw new QueryRequestError('INVALID_RESPONSE');
+      if (typeof version !== 'string' || !version.trim()) {
+        throw new QueryRequestError('INVALID_RESPONSE');
+      }
       return version;
     });
   }
@@ -771,33 +798,22 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
     }
   }
 
-  /**
-   * 버전 비교
-   */
+  /** 검색 결과의 숫자 버전과 Maven의 공통 한정자를 비교한다. */
   private compareVersions(a: string, b: string): number {
-    const normalize = (v: string) =>
-      v
-        .replace(/(\d)([a-z])/gi, '$1-$2')
-        .split(/[.-]/)
-        .map((part) => (/^\d+$/.test(part) ? Number(part) : part.toLowerCase()));
-    const prerelease = /^(?:alpha|beta|milestone|rc|cr|snapshot|preview|ea|a|b|m)\d*$/;
-
-    const partsA = normalize(a);
-    const partsB = normalize(b);
-
-    for (let i = 0; i < Math.max(partsA.length, partsB.length); i++) {
-      const partA = partsA[i] ?? 0;
-      const partB = partsB[i] ?? 0;
-
-      if (typeof partA === 'number' && typeof partB === 'number') {
-        if (partA !== partB) return partA - partB;
-      } else {
-        const strA = String(partA);
-        const strB = String(partB);
-        const preA = prerelease.test(strA);
-        const preB = prerelease.test(strB);
-        if (preA !== preB) return preA ? -1 : 1;
-        if (strA !== strB) return strA.localeCompare(strB, 'en', { numeric: true });
+    const tokenize = (version: string) => version.toLowerCase().match(/\d+|[^\d._-]+/g) ?? [];
+    const left = tokenize(a);
+    const right = tokenize(b);
+    for (let i = 0; i < Math.max(left.length, right.length); i++) {
+      const x = left[i] ?? '0';
+      const y = right[i] ?? '0';
+      if (x === y) continue;
+      const rankX = mavenPartOrder(x);
+      const rankY = mavenPartOrder(y);
+      if (rankX !== rankY) return rankX - rankY;
+      // 같은 순위의 별칭은 동등하게 처리하고 숫자와 사용자 한정자는 값으로 비교한다.
+      if (rankX > 1) {
+        const compared = x.localeCompare(y, 'en', { numeric: true });
+        if (compared) return compared;
       }
     }
     return 0;

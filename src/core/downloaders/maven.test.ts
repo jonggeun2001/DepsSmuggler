@@ -242,6 +242,7 @@ describe('MavenDownloader 클래스 메서드 테스트', () => {
         get: vi.fn().mockResolvedValue({
           data: {
             response: {
+              numFound: 3,
               docs: [
                 { g: 'com.google.code.gson', a: 'gson', v: '2.10.1' },
                 { g: 'com.google.code.gson', a: 'gson', v: '2.10.0' },
@@ -368,7 +369,9 @@ describe('Maven 검색 경로와 오류 처리', () => {
     const secondary = 'https://central.sonatype.com/solrsearch/select';
     const get = vi.fn();
     const result = { g: 'com.example', a: 'open', latestVersion: '2.1' };
-    const response = (...docs: unknown[]) => ({ data: { response: { docs } } });
+    const response = (...docs: unknown[]) => ({
+      data: { response: { numFound: docs.length, docs } },
+    });
 
     beforeEach(() => {
       get.mockReset();
@@ -415,6 +418,29 @@ describe('Maven 검색 경로와 오류 처리', () => {
       get.mockResolvedValueOnce(response());
       expect(await downloader.searchPackages('nonexistent')).toEqual([]);
       expect(get).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { numFound: 1, docs: [] },
+      { numFound: 0, docs: [result] },
+      { numFound: -1, docs: [] },
+      { numFound: '0', docs: [] },
+    ])('결과 수와 첫 페이지가 모순되면 대체 API를 조회한다 (%j)', async (invalid) => {
+      get
+        .mockResolvedValueOnce({ data: { response: invalid } })
+        .mockResolvedValueOnce(response(result));
+      expect(await downloader.searchPackages('open')).toMatchObject([{ name: 'com.example:open' }]);
+      expect(get.mock.calls.map(([url]) => url)).toEqual([primary, secondary]);
+    });
+
+    it('오류 상태의 검색 응답은 정상 0건으로 표시하지 않는다', async () => {
+      get.mockResolvedValue({
+        data: { responseHeader: { status: 500 }, response: { numFound: 0, docs: [] } },
+      });
+      await expect(downloader.searchPackages('open')).rejects.toMatchObject({
+        failure: { code: 'INVALID_RESPONSE' },
+      });
+      expect(get).toHaveBeenCalledTimes(2);
     });
 
     it('HTML 차단 페이지가 200으로 와도 다른 API를 사용한다', async () => {
@@ -509,6 +535,16 @@ describe('Maven 검색 경로와 오류 처리', () => {
       expect(get.mock.calls[1][0]).toBe(primary);
     });
 
+    it('형식이 잘못된 XML 버전 목록은 공개 API에서 다시 조회한다', async () => {
+      get
+        .mockResolvedValueOnce({
+          data: '<metadata><versioning><versions>invalid</versions></versioning></metadata>',
+        })
+        .mockResolvedValueOnce(response({ g: 'example', a: 'open', v: '1.0' }));
+      expect(await downloader.getVersions('example:open')).toEqual(['1.0']);
+      expect(get.mock.calls[1][0]).toBe(primary);
+    });
+
     it('XML의 버전 목록만 읽고 같은 숫자 버전의 정식판을 사전 출시판보다 앞에 둔다', async () => {
       get.mockResolvedValueOnce({
         data: `<metadata>
@@ -528,6 +564,29 @@ describe('Maven 검색 경로와 오류 처리', () => {
         '0.9.0',
       ]);
     });
+
+    it.each(['RELEASE', 'Final', 'GA'])(
+      '정식판 %s 표기보다 숫자 패치 버전을 먼저 비교한다',
+      async (suffix) => {
+        const versions = [
+          `1.0.${suffix}`,
+          `1.0.1.${suffix}`,
+          '1.0.1-RC1',
+          '1.0.1-M1',
+          '1.0.0-beta',
+        ];
+        get.mockResolvedValueOnce({
+          data: `<metadata><versioning><versions>${versions.map((v) => `<version>${v}</version>`).join('')}</versions></versioning></metadata>`,
+        });
+        expect(await downloader.getVersions('example:open')).toEqual([
+          `1.0.1.${suffix}`,
+          '1.0.1-RC1',
+          '1.0.1-M1',
+          `1.0.${suffix}`,
+          '1.0.0-beta',
+        ]);
+      }
+    );
 
     it('단일 버전을 숫자로 변환하지 않고 그대로 유지한다', async () => {
       get.mockResolvedValueOnce({
