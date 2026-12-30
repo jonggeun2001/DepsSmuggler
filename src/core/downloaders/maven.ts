@@ -15,6 +15,7 @@ import logger from '../../utils/logger';
 import { verifyFileChecksum } from '../shared/integrity/checksum';
 import { isNativeArtifact } from '../shared/maven-utils';
 import { sanitizePath } from '../shared/path-utils';
+import { sortByRelevance } from '../shared/search-utils';
 import { BaseLanguageDownloader } from './lang-shared/base-language-downloader';
 import { waitForDownloadResume, type DownloadControlOptions } from '../shared/download-control';
 
@@ -135,6 +136,7 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
   readonly type = 'maven' as const;
   private client: AxiosInstance;
   private readonly searchUrl = 'https://search.maven.org/solrsearch/select';
+  private readonly secondarySearchUrl = 'https://central.sonatype.com/solrsearch/select';
   private readonly repoUrl = MAVEN_CENTRAL_URL;
 
   constructor() {
@@ -176,25 +178,7 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
       }
 
       if (!parsed.keyword) return [];
-      return await this.searchCentral({ q: parsed.keyword, rows: 20 }, (doc) => {
-        const version = doc.latestVersion ?? doc.v;
-        if (
-          typeof doc.g !== 'string' ||
-          !doc.g.trim() ||
-          typeof doc.a !== 'string' ||
-          !doc.a.trim() ||
-          typeof version !== 'string' ||
-          !version.trim()
-        ) {
-          throw new QueryRequestError('INVALID_RESPONSE');
-        }
-        return {
-          type: 'maven',
-          name: `${doc.g}:${doc.a}`,
-          version,
-          metadata: { groupId: doc.g, artifactId: doc.a },
-        };
-      });
+      return await this.searchKeywords(parsed.keyword);
     } catch (error) {
       if (error instanceof QueryRequestError) throw error;
       const failure = toQueryFailure(error);
@@ -228,37 +212,80 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
     };
   }
 
-  /** 공개 검색 API에서 유효한 응답을 받으면 결과가 0건이어도 종료한다. */
-  private async searchCentral<T>(
-    params: { q: string; rows: number; core?: 'gav' },
-    parse: (doc: MavenArtifact) => T
-  ): Promise<T[]> {
-    return tryMavenRepositories(
-      [this.searchUrl, 'https://central.sonatype.com/solrsearch/select'],
-      async (url) => {
-        const { data } = await this.client.get<MavenSearchResponse>(url, {
-          params: { ...params, wt: 'json' },
-          timeout: url === this.searchUrl ? 3000 : 10000,
-        });
-        const docs = data?.response?.docs;
-        const count = data?.response?.numFound;
-        // 항상 첫 페이지를 요청하므로 총 건수가 양수이면 문서가 있어야 한다.
+  private async searchKeywords(keyword: string): Promise<PackageInfo[]> {
+    const limit = 20;
+    const search = (url: string, q: string, timeout: number) =>
+      this.fetchSearchPage(url, { q, rows: limit }, timeout, (doc) => {
+        const version = doc.latestVersion ?? doc.v;
         if (
-          (data?.responseHeader && data.responseHeader.status !== 0) ||
-          !Array.isArray(docs) ||
-          !Number.isSafeInteger(count) ||
-          count < docs.length ||
-          (count > 0 && docs.length === 0)
+          typeof doc.g !== 'string' ||
+          !doc.g.trim() ||
+          typeof doc.a !== 'string' ||
+          !doc.a.trim() ||
+          typeof version !== 'string' ||
+          !version.trim()
         ) {
           throw new QueryRequestError('INVALID_RESPONSE');
         }
-        return docs.map((doc) => {
-          if (!doc || typeof doc !== 'object') throw new QueryRequestError('INVALID_RESPONSE');
-          return parse(doc);
-        });
-      },
-      canTryNextSearchApi
-    );
+        return {
+          type: 'maven' as const,
+          name: `${doc.g}:${doc.a}`,
+          version,
+          metadata: { groupId: doc.g, artifactId: doc.a },
+        };
+      });
+
+    // 첫 요청에서 인증서 오류나 요청 제한이 발생하면 두 번째 요청을 보내지 않는다.
+    const first = await search(this.searchUrl, keyword, 3000).catch((error: unknown) => {
+      if (axios.isCancel(error) || !canTryNextSearchApi(error)) throw error;
+      return undefined;
+    });
+
+    // 두 색인의 등록 시점과 단어 분리 방식이 달라 성공한 첫 페이지도 보완한다.
+    const compoundName = /^\w[\w.-]*$/.test(keyword) && /[-_]/.test(keyword);
+    const query = compoundName ? `a:${keyword}*` : keyword;
+    const timeout = first?.length ? 3000 : 10000;
+    const second = await search(this.secondarySearchUrl, query, timeout).catch((error: unknown) => {
+      if (axios.isCancel(error) || !first?.length) throw error;
+      return [];
+    });
+
+    const unique = new Map<string, (typeof second)[number]>();
+    for (const pkg of [...(first ?? []), ...second]) {
+      const previous = unique.get(pkg.name);
+      if (!previous || this.compareVersions(pkg.version, previous.version) > 0) {
+        unique.set(pkg.name, pkg);
+      }
+    }
+    return sortByRelevance([...unique.values()], keyword, 'maven').slice(0, limit);
+  }
+
+  private async fetchSearchPage<T>(
+    url: string,
+    params: { q: string; rows: number; core?: 'gav' },
+    timeout: number,
+    parse: (doc: MavenArtifact) => T
+  ): Promise<T[]> {
+    const { data } = await this.client.get<MavenSearchResponse>(url, {
+      params: { ...params, wt: 'json' },
+      timeout,
+    });
+    const docs = data?.response?.docs;
+    const count = data?.response?.numFound;
+    // 항상 첫 페이지를 요청하므로 총 건수가 양수이면 문서가 있어야 한다.
+    if (
+      (data?.responseHeader && data.responseHeader.status !== 0) ||
+      !Array.isArray(docs) ||
+      !Number.isSafeInteger(count) ||
+      count < docs.length ||
+      (count > 0 && docs.length === 0)
+    ) {
+      throw new QueryRequestError('INVALID_RESPONSE');
+    }
+    return docs.map((doc) => {
+      if (!doc || typeof doc !== 'object') throw new QueryRequestError('INVALID_RESPONSE');
+      return parse(doc);
+    });
   }
 
   /**
@@ -327,14 +354,26 @@ export class MavenDownloader extends BaseLanguageDownloader implements IDownload
    * Search API에서 버전 목록 조회 (폴백용)
    */
   private async getVersionsFromSearchApi(groupId: string, artifactId: string): Promise<string[]> {
-    const versions = await this.searchCentral(
-      { q: `g:"${groupId}" AND a:"${artifactId}"`, core: 'gav', rows: 100 },
-      (doc) => {
-        if (doc.g !== groupId || doc.a !== artifactId || typeof doc.v !== 'string' || !doc.v.trim()) {
-          throw new QueryRequestError('INVALID_RESPONSE');
-        }
-        return doc.v;
-      }
+    const versions = await tryMavenRepositories(
+      [this.searchUrl, this.secondarySearchUrl],
+      (url) =>
+        this.fetchSearchPage(
+          url,
+          { q: `g:"${groupId}" AND a:"${artifactId}"`, core: 'gav', rows: 100 },
+          url === this.searchUrl ? 3000 : 10000,
+          (doc) => {
+            if (
+              doc.g !== groupId ||
+              doc.a !== artifactId ||
+              typeof doc.v !== 'string' ||
+              !doc.v.trim()
+            ) {
+              throw new QueryRequestError('INVALID_RESPONSE');
+            }
+            return doc.v;
+          }
+        ),
+      canTryNextSearchApi
     );
 
     // 버전 정렬 (최신순)

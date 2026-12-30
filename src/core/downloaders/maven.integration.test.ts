@@ -44,6 +44,14 @@ describeIntegration('Maven 통합 테스트', () => {
 
   // ==================== 다운로더 테스트 ====================
 
+  it('opensearch-spark-35 키워드 검색에 Scala 2.12와 2.13 아티팩트가 모두 나온다', async () => {
+    const results = await downloader.searchPackages('opensearch-spark-35');
+    const names = results.map((pkg) => pkg.name);
+    expect(names).toContain('org.opensearch.client:opensearch-spark-35_2.12');
+    expect(names).toContain('org.opensearch.client:opensearch-spark-35_2.13');
+    expect(new Set(names).size).toBe(names.length);
+  });
+
   describe('다운로더 - log4j-core', () => {
     const groupId = 'org.apache.logging.log4j';
     const artifactId = 'log4j-core';
