@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Keep the native Docker image ID check on the previously verified runner.
+        os: [ubuntu-24.04, windows-latest, macos-latest]
         node-version: ['24.22.1']
 
     runs-on: ${{ matrix.os }}
